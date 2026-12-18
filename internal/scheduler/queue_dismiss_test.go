@@ -57,6 +57,12 @@ func TestAStuckRemovalCanBeDismissedFromTheQueue(t *testing.T) {
 	if td, ok := svc.TrackedDownloadByQueueID(queueID); !ok || td.State != domain.TrackedDownloadStateFailed {
 		t.Fatalf("queue entry %d = %+v (found %v); want it shown as failed", queueID, td, ok)
 	}
+	if c.attempts != 1 {
+		t.Fatalf("first removal made %d client attempts, want one", c.attempts)
+	}
+	if rows := w.rows(`SELECT state, removal FROM download_jobs`); len(rows) != 1 || rows[0]["state"] != "removal_authorised" || rows[0]["removal"] != "user" {
+		t.Fatalf("jobs = %v, want the user removal still authorised", rows)
+	}
 	if err := svc.RemoveTrackedDownload(w.ctx, queueID, false, false, true); err != nil {
 		t.Fatalf("dismissing the stuck removal = %v", err)
 	}
@@ -79,6 +85,9 @@ func TestAReadOnlyRefusalEndsTheRemoval(t *testing.T) {
 	if err := svc.RemoveTrackedDownload(w.ctx, queueID, true, false, true); err != nil {
 		t.Fatalf("remove = %v", err)
 	}
+	if c.attempts != 1 {
+		t.Fatalf("removal made %d client attempts, want one read-only refusal", c.attempts)
+	}
 	if rows := w.rows(`SELECT state, removal FROM download_jobs`); len(rows) != 1 || rows[0]["state"] != "ignored" || rows[0]["removal"] != "" {
 		t.Fatalf("jobs = %v, want the job ignored with no removal", rows)
 	}
@@ -88,5 +97,33 @@ func TestAReadOnlyRefusalEndsTheRemoval(t *testing.T) {
 	}
 	if c.attempts != attempts || len(svc.TrackedDownloads()) != 0 {
 		t.Fatalf("after a read-only refusal: %d removal attempts (was %d), queue %v", c.attempts, attempts, svc.TrackedDownloads())
+	}
+}
+
+// A client that refuses an automatic removal as read-only ends it too: a
+// failed download whose removal was proven is ignored with no removal
+// left authorised, its item stays, and no later poll retries it.
+func TestAReadOnlyRefusalEndsAnAutomaticRemoval(t *testing.T) {
+	w, svc, c, _ := refusingWorld(t, download.ErrReadOnly)
+	w.removals(false, true)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	w.list(w.item(title, download.ItemStatusFailed, w.at(0)))
+	if _, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil && !errors.Is(err, download.ErrReadOnly) {
+		t.Fatalf("poll = %v", err)
+	}
+	if c.attempts != 1 {
+		t.Fatalf("the failed download's removal made %d client attempts, want one read-only refusal", c.attempts)
+	}
+	if rows := w.rows(`SELECT state, removal FROM download_jobs`); len(rows) != 1 || rows[0]["state"] != "ignored" || rows[0]["removal"] != "" {
+		t.Fatalf("jobs = %v, want the job ignored with no removal", rows)
+	}
+	if _, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.attempts != 1 || len(svc.TrackedDownloads()) != 0 {
+		t.Fatalf("after a read-only refusal: %d removal attempts, queue %v", c.attempts, svc.TrackedDownloads())
+	}
+	if items, err := c.GetItems(w.ctx); err != nil || len(items) != 1 {
+		t.Fatalf("client items = %v, %v; want the item kept", items, err)
 	}
 }

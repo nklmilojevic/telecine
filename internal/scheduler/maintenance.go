@@ -52,9 +52,15 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 	if err != nil {
 		return 0, err
 	}
-	imp, err := s.buildImporter(ctx)
-	if err != nil {
-		return 0, err
+	// The importer is built from the settings the placement check uses, so
+	// one import never mixes two versions of them.
+	imp := s.customImporter
+	if imp == nil {
+		inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true, domain.MediaTypeMovie)
+		if err != nil {
+			return 0, err
+		}
+		imp = s.buildImporterWithInputs(inputs, domain.MediaTypeMovie)
 	}
 	_, hadExistingFile := movieFiles[movie.ID]
 

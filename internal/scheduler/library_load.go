@@ -430,10 +430,11 @@ func (s *Service) loadRootFolders(ctx context.Context) ([]string, error) {
 	return all, err
 }
 
-// loadRootFolderLists returns, from one read, every root folder and the
-// ones a movie may live in: every registered root but those registered for
-// series, and the configured ones; and those registered for series, which
-// no movie lives inside (importer.EnsureContainedInMovieRoots).
+// loadRootFolderLists returns, from one read, every root folder, the movie
+// root candidates (every registered root but those registered for series,
+// and the configured ones), and the roots registered for series. Where
+// movie and series roots overlap, importer.EnsureContainedInMovieRoots
+// decides which owns a path: the most specific.
 func (s *Service) loadRootFolderLists(ctx context.Context) (all, movie, series []string, err error) {
 	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {

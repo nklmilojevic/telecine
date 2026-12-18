@@ -80,3 +80,52 @@ func TestASeriesRootAliasOfAMovieRootIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A registered series root that is absent, its volume not mounted, still
+// holds its place in the movie root: a movie placed there would be hidden
+// when the volume is mounted again.
+func TestAnAbsentSeriesRootInsideAMovieRootIsRefused(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := filepath.Join(base, "media")
+	if err := os.MkdirAll(media, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tv := filepath.Join(media, "TV")
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{tv}, filepath.Join(tv, "Dune (2021)")); !errors.Is(err, ErrPathOutsideAllowedRoot) {
+		t.Fatalf("movie inside the absent series root: %v, want it refused", err)
+	}
+	if _, err := os.Lstat(tv); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("series root after the check: %v, want it still absent", err)
+	}
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{tv}, filepath.Join(media, "Dune (2021)")); err != nil {
+		t.Fatalf("movie beside the absent series root: %v", err)
+	}
+}
+
+// On a filesystem that ignores case, a destination naming a series root in
+// another case is inside that root, and a movie root registered below it
+// under another case still owns its own files.
+func TestASeriesRootNamedInAnotherCaseIsRefused(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := filepath.Join(base, "media")
+	tv := filepath.Join(media, "TV")
+	films := filepath.Join(tv, "Films")
+	if err := os.MkdirAll(films, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(media, "tv")); err != nil {
+		t.Skip("the filesystem is case-sensitive")
+	}
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{tv}, filepath.Join(media, "tv", "Dune (2021)")); !errors.Is(err, ErrPathOutsideAllowedRoot) {
+		t.Fatalf("movie in the series root spelled tv: %v, want it refused", err)
+	}
+	if _, _, err := EnsureContainedInMovieRoots([]string{media, films}, []string{tv}, filepath.Join(media, "tv", "films", "Dune (2021)")); err != nil {
+		t.Fatalf("movie in the movie root inside it, spelled in lower case: %v", err)
+	}
+}

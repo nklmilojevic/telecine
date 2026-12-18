@@ -34,6 +34,8 @@ import (
 
 type mockDownloadClient struct {
 	cfg domain.DownloadClientConfig
+	// protocol is the one the client takes; torrent when unset.
+	protocol domain.Protocol
 
 	mu             sync.Mutex
 	items          []download.DownloadItem
@@ -51,7 +53,12 @@ type mockDownloadClient struct {
 }
 
 func (m *mockDownloadClient) Config() domain.DownloadClientConfig { return m.cfg }
-func (m *mockDownloadClient) Protocol() domain.Protocol           { return domain.ProtocolTorrent }
+func (m *mockDownloadClient) Protocol() domain.Protocol {
+	if m.protocol != "" {
+		return m.protocol
+	}
+	return domain.ProtocolTorrent
+}
 func (m *mockDownloadClient) Test(context.Context) (*download.ClientInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

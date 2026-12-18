@@ -65,7 +65,8 @@ func TestAMovieImportWaitsForRoomOnTheDisk(t *testing.T) {
 	if res, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Blocked != 1 {
 		t.Fatalf("poll with room for the reserve but not the video = %+v, %v; want the import blocked", res, err)
 	}
-	if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "insufficient disk space") {
+	if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "insufficient disk space") ||
+		!strings.Contains(msgs, `"title":"Import blocked"`) {
 		t.Fatalf("job = %s %s, want blocked for disk space", state, msgs)
 	}
 	if rows := w.rows(`SELECT id FROM movie_files`); len(rows) != 0 {
@@ -273,6 +274,65 @@ func TestAMovieGrabDefersToTheImportWhenTheReleaseDecidesTheFolder(t *testing.T)
 	}
 }
 
+// A movie with no stored folder is measured where the import puts it: in
+// the folder naming builds below its root, or below the first movie root
+// when it has no root either, and in the file's fixed subfolder there.
+func TestAMovieGrabMeasuresTheFolderTheImportBuildsForAMovieWithoutAPath(t *testing.T) {
+	for _, noRoot := range []bool{false, true} {
+		for _, via := range []string{"search", "rss"} {
+			t.Run(fmt.Sprintf("%s/noRoot=%v", via, noRoot), func(t *testing.T) {
+				ctx := context.Background()
+				st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(p string) (int64, error) {
+					if filepath.Base(p) == "Extras" {
+						return 1 << 40, nil
+					}
+					return 0, nil
+				}))
+				if err := os.MkdirAll(filepath.Join(movie.Path, "Extras"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				root := movie.RootFolderPath
+				if noRoot {
+					root = ""
+				}
+				if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET path = '', root_folder_path = ? WHERE id = ?`, root, movie.ID); err != nil {
+					t.Fatal(err)
+				}
+				naming := organizer.DefaultNamingConfig()
+				naming.RenameMovies = true
+				naming.MovieFolderFormat = filepath.Base(movie.Path)
+				naming.StandardMovieFormat = "Extras/{Movie CleanTitle}"
+				raw, err := json.Marshal(naming)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO settings (key, value_json, updated_at) VALUES ('naming', ?, 't')
+					ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, string(raw)); err != nil {
+					t.Fatal(err)
+				}
+				var grabbed int
+				if via == "search" {
+					grabbed, err = svc.SearchMovies(ctx, []int64{movie.ID}, false)
+				} else {
+					var res scheduler.RssSyncResult
+					res, err = svc.RssSync(ctx)
+					grabbed, err = res.Grabbed, errors.Join(err, joinedErr(res.GrabErrors))
+				}
+				if err != nil || grabbed != 1 || len(client.snapshotAdded()) != 1 {
+					t.Fatalf("%s = %d, %v (added %v); want the release grabbed, measured in Extras", via, grabbed, err, client.snapshotAdded())
+				}
+			})
+		}
+	}
+}
+
+func joinedErr(msgs []string) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(msgs, "; "))
+}
+
 // A reserve near the largest size the setting allows is compared without
 // overflowing: a copy that does not fit beside it is blocked, however much
 // is free.
@@ -304,8 +364,10 @@ func TestAMovieGrabRefusesAReserveBeyondTheByteRange(t *testing.T) {
 	if grabbed, err := svc.SearchMovies(ctx, []int64{movie.ID}, false); grabbed != 0 || !errors.Is(err, scheduler.ErrInsufficientDiskSpace) || !strings.Contains(err.Error(), movie.Title) {
 		t.Fatalf("search = %d, %v; want no grab and the reserve refused for %s", grabbed, err, movie.Title)
 	}
-	if res, err := svc.RssSync(ctx); res.Grabbed != 0 {
-		t.Fatalf("RSS = %+v, %v; want no grab", res, err)
+	if res, err := svc.RssSync(ctx); err != nil || res.Grabbed != 0 ||
+		!strings.Contains(strings.Join(res.GrabErrors, "; "), "exceeds the supported range") ||
+		!strings.Contains(strings.Join(res.GrabErrors, "; "), movie.Title) {
+		t.Fatalf("RSS = %+v, %v; want no grab and the reserve refused for %s", res, err, movie.Title)
 	}
 	if added := client.snapshotAdded(); len(added) != 0 {
 		t.Fatalf("grabbed %v under a reserve beyond the byte range", added)

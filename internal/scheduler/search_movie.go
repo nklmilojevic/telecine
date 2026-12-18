@@ -13,6 +13,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/indexer"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
@@ -109,7 +110,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			return grabbed, errors.Join(append(spaceErrs, qerr)...)
 		}
 		evalCtx.Queue = queuedMovieReleases(queue, state.movieByID)
-		if ferr := s.setMovieFreeSpace(&evalCtx, movie, state.settings.naming, freeSpace); ferr != nil {
+		if ferr := s.setMovieFreeSpace(ctx, &evalCtx, movie, state.settings.naming, freeSpace); ferr != nil {
 			// The space of one movie's folder is not another's.
 			spaceErrs = append(spaceErrs, ferr)
 			continue
@@ -226,30 +227,35 @@ func absInt(v int) int {
 // setMovieFreeSpace gives a movie's evaluation the free space where its
 // file would be placed, so a release that would not fit is rejected, as
 // for TV. A free space that cannot be measured stops the movie's grabs.
-// The place is the folder naming puts the file in, as the import measures
-// it; when that folder depends on the release (its quality, group or
-// edition, say), no grab-time check is made and the import's placement
-// check decides.
-func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.Movie, naming organizer.NamingConfig, cache map[string]cachedFreeSpaceResult) error {
+// The place is the folder naming puts the file in, below the movie's folder
+// as the import builds it when none is stored, as the import measures it;
+// when that folder depends on the release (its quality, group or edition,
+// say), no grab-time check is made and the import's placement check
+// decides.
+func (s *Service) setMovieFreeSpace(ctx context.Context, evalCtx *decision.EvalContext, movie domain.Movie, naming organizer.NamingConfig, cache map[string]cachedFreeSpaceResult) error {
 	if evalCtx.MediaManagement.SkipFreeSpaceCheckWhenImporting {
 		return nil
 	}
 	if r := evalCtx.MediaManagement.MinimumFreeSpaceWhenImporting; r > math.MaxInt64/(1024*1024) {
 		return fmt.Errorf("%w: movie %q: import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, movie.Title, r)
 	}
-	target := strings.TrimSpace(movie.Path)
-	if target == "" {
-		target = strings.TrimSpace(movie.RootFolderPath)
+	// Only a movie with neither a folder nor a root falls back to the
+	// first movie root, as the import does.
+	var roots []string
+	if strings.TrimSpace(movie.Path) == "" && strings.TrimSpace(movie.RootFolderPath) == "" {
+		_, movieRoots, _, err := s.loadRootFolderLists(ctx)
+		if err != nil {
+			return fmt.Errorf("measure available disk space for movie %q: %w", movie.Title, err)
+		}
+		roots = movieRoots
 	}
-	if target == "" {
+	movie.Path = importer.MovieFolderPath(organizer.NewBuilder(naming), movie, roots)
+	if movie.Path == "" {
 		return fmt.Errorf("measure available disk space for movie %q: destination path is empty", movie.Title)
 	}
-	if strings.TrimSpace(movie.Path) != "" {
-		dir, known := movieFileFolder(movie, naming)
-		if !known {
-			return nil
-		}
-		target = dir
+	target, known := movieFileFolder(movie, naming)
+	if !known {
+		return nil
 	}
 	// A folder not made yet is measured on its nearest existing ancestor;
 	// one that cannot be looked up is not measured at all.

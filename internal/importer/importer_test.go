@@ -776,6 +776,66 @@ func TestRescanMovie(t *testing.T) {
 	}
 }
 
+// A series root registered inside the movie's folder is not the movie's:
+// a rescan neither catalogues the episodes there as movie files nor drops
+// a row whose file is there, while the movie's own video beside it is
+// found.
+func TestRescanMovieLeavesASeriesRootInsideItsFolderAlone(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	imp := newTestImporter(env)
+	nowStr := env.now.Format(time.RFC3339Nano)
+
+	tvRoot := filepath.Join(env.movie.Path, "TV")
+	if _, err := env.store.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path: tvRoot, Accessible: 1, MediaType: string(domain.MediaTypeSeries), CreatedAt: nowStr, UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolderWithMediaType: %v", err)
+	}
+	own := filepath.Join(env.movie.Path, "Arrival (2016) Bluray-1080p.mkv")
+	episode := filepath.Join(tvRoot, "Show", "Show S01E01.mkv")
+	listed := filepath.Join(tvRoot, "Show", "Show S01E02.mkv")
+	for _, p := range []string{own, episode, listed} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		generateTestVideo(t, p, 2, oldTime)
+	}
+	rel, err := filepath.Rel(env.movie.Path, listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := env.store.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: env.movie.ID, RelativePath: filepath.ToSlash(rel), Path: listed, Size: 1234,
+		DateAdded: nowStr, QualityJson: "{}", LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateMovieFile: %v", err)
+	}
+
+	res, err := imp.RescanMovie(ctx, env.movie.ID)
+	if err != nil {
+		t.Fatalf("RescanMovie: %v", err)
+	}
+	if len(res.Added) != 1 || filepath.Base(res.Added[0].Path) != filepath.Base(own) || len(res.Removed) != 0 || len(res.Updated) != 0 {
+		t.Fatalf("rescan = added %+v, removed %v, updated %+v; want only %s added", res.Added, res.Removed, res.Updated, own)
+	}
+	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(ctx, env.movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("movie files = %+v, want the row in the series root and %s", rows, own)
+	}
+	for _, r := range rows {
+		if r.ID == row.ID && (r.Path != listed || r.Size != 1234 || r.MediaInfoJson.Valid) {
+			t.Fatalf("row in the series root = %+v, want it unchanged", r)
+		}
+	}
+}
+
 var errSimulatedPostTransferProbe = errors.New("simulated post-transfer probe failure")
 
 type failOnPathProber struct {

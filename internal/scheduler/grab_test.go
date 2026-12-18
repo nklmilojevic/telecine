@@ -41,23 +41,34 @@ func grabThroughIndexer(t *testing.T, w *goldenWorld, m goldenMedia, release dom
 
 // The outcome of fetching a grab's payload from a known indexer is counted
 // in that indexer's grab stats, for movies and TV alike: one successful
-// grab when the fetch works, one failed grab when it does not.
+// grab when the fetch works, one failed grab when it does not. A fetch
+// that works counts as successful though no client then takes the
+// download.
 func TestAGrabCountsInItsIndexersGrabStats(t *testing.T) {
 	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
-		for _, fetched := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s fetched=%v", m.name, fetched), func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			fetched, refused bool
+		}{{"fetched", true, false}, {"not fetched", false, false}, {"fetched, no client", true, true}} {
+			t.Run(fmt.Sprintf("%s %s", m.name, tc.name), func(t *testing.T) {
 				w := newGoldenWorld(t, m)
 				release := goldenRelease(m.title("1080p.WEB-DL.x264", 1))
-				if !fetched {
+				if !tc.fetched {
 					release.DownloadURL, release.MagnetURL = "", "magnet:?dn=missing-hash"
 				}
+				if tc.refused {
+					w.exec(`UPDATE download_clients SET enabled = 0`)
+				}
 				err := grabThroughIndexer(t, w, m, release)
-				if fetched != (err == nil) {
-					t.Fatalf("grab = %v, want fetched=%v", err, fetched)
+				if (tc.fetched && !tc.refused) != (err == nil) {
+					t.Fatalf("grab = %v, want it to succeed only when fetched and taken", err)
+				}
+				if added := w.client.snapshotAdded(); tc.refused && len(added) != 0 {
+					t.Fatalf("added %v with no enabled client", added)
 				}
 				got := w.rows(`SELECT event_type, successful FROM indexer_stats WHERE event_type = 'grab'`)
 				want := "0"
-				if fetched {
+				if tc.fetched {
 					want = "1"
 				}
 				if len(got) != 1 || fmt.Sprint(got[0]["successful"]) != want {
@@ -69,30 +80,43 @@ func TestAGrabCountsInItsIndexersGrabStats(t *testing.T) {
 }
 
 // A release of unknown protocol takes the protocol of the payload its
-// indexer serves, and the grab records it in its job and history.
+// indexer serves, a magnet's or an NZB's, and the grab records it in its
+// job and history.
 func TestAGrabRecordsTheProtocolItsPayloadShows(t *testing.T) {
+	nzb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-nzb")
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file subject="release"></file></nzb>`)
+	}))
+	t.Cleanup(nzb.Close)
 	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
-		t.Run(m.name, func(t *testing.T) {
-			w := newGoldenWorld(t, m)
-			release := goldenRelease(m.title("1080p.WEB-DL.x264", 1))
-			release.Protocol = ""
-			if err := grabThroughIndexer(t, w, m, release); err != nil {
-				t.Fatal(err)
-			}
-			jobs := w.rows(`SELECT protocol FROM download_jobs`)
-			if len(jobs) != 1 || jobs[0]["protocol"] != string(domain.ProtocolTorrent) {
-				t.Fatalf("jobs = %v, want one torrent job", jobs)
-			}
-			hist := w.rows(`SELECT json_extract(data_json, '$.protocol') AS protocol FROM history WHERE event_type = 'grabbed'`)
-			if len(hist) == 0 {
-				t.Fatal("no grabbed history")
-			}
-			for _, h := range hist {
-				if h["protocol"] != string(domain.ProtocolTorrent) {
-					t.Fatalf("grabbed history = %v, want torrent", hist)
+		for _, want := range []domain.Protocol{domain.ProtocolTorrent, domain.ProtocolUsenet} {
+			t.Run(fmt.Sprintf("%s %s", m.name, want), func(t *testing.T) {
+				w := newGoldenWorld(t, m)
+				release := goldenRelease(m.title("1080p.WEB-DL.x264", 1))
+				release.Protocol = ""
+				if want == domain.ProtocolUsenet {
+					// The world's one client takes only Usenet downloads.
+					release.MagnetURL, release.DownloadURL = "", nzb.URL+"/release.nzb"
+					w.client.protocol = domain.ProtocolUsenet
 				}
-			}
-		})
+				if err := grabThroughIndexer(t, w, m, release); err != nil {
+					t.Fatal(err)
+				}
+				jobs := w.rows(`SELECT protocol FROM download_jobs`)
+				if len(jobs) != 1 || jobs[0]["protocol"] != string(want) {
+					t.Fatalf("jobs = %v, want one %s job", jobs, want)
+				}
+				hist := w.rows(`SELECT json_extract(data_json, '$.protocol') AS protocol FROM history WHERE event_type = 'grabbed'`)
+				if len(hist) == 0 {
+					t.Fatal("no grabbed history")
+				}
+				for _, h := range hist {
+					if h["protocol"] != string(want) {
+						t.Fatalf("grabbed history = %v, want %s", hist, want)
+					}
+				}
+			})
+		}
 	}
 }
 
