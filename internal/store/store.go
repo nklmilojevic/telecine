@@ -158,14 +158,23 @@ func (s *Store) WithTx(ctx context.Context, fn func(q *sqlc.Queries) error) erro
 
 // HoldWrites runs fn while holding the store's write lock, writing
 // nothing: no write commits until fn returns, so what fn reads stays the
-// store's state for as long as it acts on it. fn must not write through
-// the store.
+// store's state for as long as it acts on it. The hold outlives ctx's
+// cancellation once fn has started, as fn may act on the disk without
+// stopping for it. fn must not write through the store.
 func (s *Store) HoldWrites(ctx context.Context, fn func() error) error {
-	tx, err := s.writer.BeginTx(ctx, nil)
+	conn, err := s.writer.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("hold writes: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return fmt.Errorf("hold writes: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return fn()
 }
 

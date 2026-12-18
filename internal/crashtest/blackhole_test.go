@@ -398,6 +398,61 @@ func TestARootCannotBeRegisteredWhileABlackholeRemovalDeletes(t *testing.T) {
 	}
 }
 
+// A removal whose request is cancelled while the blackhole deletes still
+// holds the store's writes until the delete returns: the blackhole does
+// not stop for the request, so a root must not commit beside it.
+func TestACancelledRemovalHoldsRootsOffUntilTheDeleteReturns(t *testing.T) {
+	var later string
+	sc := Scenario{
+		Name: "harness/blackhole-root-registered-during-cancelled-delete",
+		Seed: func(ctx context.Context, w *World) error {
+			later = filepath.Join(w.Dir, "later-movies")
+			return seedBlackholeWatching(ctx, w, later)
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			request, cancel := context.WithCancel(ctx)
+			defer cancel()
+			registered := make(chan error, 1)
+			var once sync.Once
+			var during bool
+			w.Client.setRemoving(func() {
+				once.Do(func() {
+					// The request goes away while the delete runs.
+					cancel()
+					go func() {
+						_, err := w.Store.WriterDB().ExecContext(ctx, `INSERT INTO root_folders (path, media_type, created_at, updated_at) VALUES (?, 'movie', 't', 't')`, later)
+						registered <- err
+					}()
+					select {
+					case err := <-registered:
+						during = true
+						registered <- err
+					case <-time.After(300 * time.Millisecond):
+					}
+				})
+			})
+			defer w.Client.setRemoving(nil)
+			// The request's own outcome may be its cancellation.
+			_ = svc.RemoveTrackedDownload(request, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)
+			if err := <-registered; err != nil {
+				return fmt.Errorf("registering the root: %w", err)
+			}
+			if during {
+				return errors.New("a root was registered while the cancelled removal was deleting the item")
+			}
+			return nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.RunErr != nil {
+		t.Fatalf("run %v; want the root to wait for the delete", out.RunErr)
+	}
+}
+
 // A blackhole item that stops being listed as ready while the user's
 // blocklist entry is written, as one whose downloader marks it partial
 // again, is not deleted: the removal lists the client again after the
