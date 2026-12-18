@@ -159,9 +159,10 @@ func TestARemovalOfABlackholeItemNotReadyRecordsNothing(t *testing.T) {
 }
 
 // A user's removal with a blocklist of a blackhole item that a downloader
-// starts writing to again during the request records the blocklist entry
-// only with the removal: an item refused keeps its release unblocked, and
-// one removed is blocklisted.
+// starts writing to again during the request is refused and records no
+// blocklist entry: the entry is recorded only with a removal (one that goes
+// ahead is blocklisted, as TestABlackholeDeleteThatRefusesRecordsNoBlocklistEntry
+// shows).
 func TestABlocklistEntryIsRecordedOnlyWithTheBlackholeRemoval(t *testing.T) {
 	var blocklisted int
 	var removeErr error
@@ -206,7 +207,8 @@ func TestABlocklistEntryIsRecordedOnlyWithTheBlackholeRemoval(t *testing.T) {
 
 // A refusal raised by the blackhole's delete itself, after the request's
 // own checks passed, records no blocklist entry either, and leaves the job
-// as it was; a removal that goes ahead records it.
+// failed with no removal, as a refused removal leaves any job never
+// imported; a removal that goes ahead records the entry.
 func TestABlackholeDeleteThatRefusesRecordsNoBlocklistEntry(t *testing.T) {
 	for _, refuse := range []bool{true, false} {
 		var blocklisted int
