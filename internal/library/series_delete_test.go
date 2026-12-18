@@ -228,6 +228,77 @@ func TestAddMovieReportsTheFolderAnEarlierDeleteItFinishedKept(t *testing.T) {
 	assertContent(t, arrived, "arrived since")
 }
 
+// An add that settles two media under its folder reports the refusal the
+// first closed even when the second fails and stays open: the first is
+// final, so no later attempt would report it.
+func TestAddMovieReportsAClosedRefusalWhenALaterSettleFails(t *testing.T) {
+	var fail, failOther atomic.Bool
+	e := newMoveEnv(t, func(string) fsjournal.FS {
+		return hookfs.New(func(op, from, _ string) error {
+			if op == "mkdir" && strings.Contains(from, fsjournal.HoldDirPrefix) {
+				if fail.Load() || failOther.Load() && strings.Contains(from, "other-sub") {
+					return errors.New("injected I/O error")
+				}
+			}
+			return nil
+		})
+	})
+	fail.Store(true)
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, library.ErrDeleteUnfinished) {
+		t.Fatalf("DeleteMovie = %v, want ErrDeleteUnfinished", err)
+	}
+	fail.Store(false)
+	// Another movie's committed removal of a file in the folder, cut short
+	// before it ran: its file keeps the folder, whose removal the first
+	// settle refuses, and its own replay fails and stays open.
+	other := filepath.Join(e.src, "other-sub", "other.mkv")
+	if err := os.MkdirAll(filepath.Dir(other), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("other"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(e.movieID+100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.rootA, e.rootB)).Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(other)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(*sqlc.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	failOther.Store(true)
+
+	var profile int64
+	if err := e.st.WriterDB().QueryRowContext(e.ctx, `SELECT id FROM quality_profiles LIMIT 1`).Scan(&profile); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := library.NewService(library.ServiceConfig{Store: e.st, FS: hookfs.New(func(op, from, _ string) error {
+		if op == "mkdir" && strings.Contains(from, fsjournal.HoldDirPrefix) && strings.Contains(from, "other-sub") {
+			return errors.New("injected I/O error")
+		}
+		return nil
+	}), Provider: fixedMovieProvider{movie: domain.Movie{TMDBID: 329865, Title: "Arrival", Year: 2016}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.AddMovie(e.ctx, library.AddMovieRequest{TMDBID: 329865, QualityProfileID: profile, RootFolderPath: e.rootA, Path: e.src})
+	if err == nil || !strings.Contains(err.Error(), "kept files") || !strings.Contains(err.Error(), "unfinished file operations") {
+		t.Fatalf("AddMovie = %v; want both the closed refusal and the open failure reported", err)
+	}
+	assertContent(t, other, "other")
+}
+
 // A settle finishes every group of the media whose delete holds the new
 // folder; a refusal it closes elsewhere is not the new folder's, and does
 // not fail the add.
