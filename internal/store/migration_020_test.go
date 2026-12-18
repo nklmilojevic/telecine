@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -247,20 +248,54 @@ func TestMigration020MatchesAGrabWhoseIDCarriesATabOrNewline(t *testing.T) {
 }
 
 // The backfill looks up the earlier imports of each job's client download
-// ID once per job: the index that serves that lookup exists before it runs.
+// ID once per job: the statement 020 runs for it, read from the migration
+// with its temporary tables in place, seeks the jobs by client and ID
+// through the index that exists before it runs, and each ID's spellings
+// by client and key.
 func TestMigration020RunsWithTheDownloadLookupIndex(t *testing.T) {
 	ctx := context.Background()
 	raw := openAt(ctx, t, filepath.Join(t.TempDir(), "upgrade.db"), "020")
 	defer func() { _ = raw.Close() }()
-	var plan, detail string
-	rows, err := raw.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT d.imported_at FROM download_jobs d
-		WHERE d.client_id = 1 AND d.download_id = 'X' AND d.id <> 3 AND d.imported_at IS NOT NULL AND d.imported_at <> ''`)
+	body, err := os.ReadFile(filepath.Join("migrations", "020_backfill_job_grabs.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	statement := func(start, end string) string {
+		t.Helper()
+		src := string(body)
+		i := strings.Index(src, start)
+		if i < 0 {
+			t.Fatalf("020 has no %q", start)
+		}
+		j := strings.Index(src[i:], end)
+		if j < 0 {
+			t.Fatalf("020's %q has no end %q", start, end)
+		}
+		return src[i : i+j+len(end)]
+	}
+	// Temporary tables belong to one connection: the plan is read on it.
+	conn, err := raw.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	for _, ddl := range []string{
+		statement("CREATE TEMP TABLE m020_jobs (", "\n);"),
+		statement("CREATE TEMP TABLE m020_spellings (", "\n);"),
+	} {
+		if _, err := conn.ExecContext(ctx, ddl); err != nil {
+			t.Fatalf("%s: %v", ddl, err)
+		}
+	}
+	rows, err := conn.QueryContext(ctx, "EXPLAIN QUERY PLAN "+strings.TrimSuffix(statement("UPDATE m020_jobs SET after = (", "\n);"), ";"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = rows.Close() }()
+	var plan string
 	for rows.Next() {
 		var id, parent, unused int64
+		var detail string
 		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
 			t.Fatal(err)
 		}
@@ -269,9 +304,13 @@ func TestMigration020RunsWithTheDownloadLookupIndex(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(plan, "USING INDEX idx_download_jobs_download (client_id=? AND download_id=?)") &&
-		!strings.Contains(plan, "USING COVERING INDEX idx_download_jobs_download (client_id=? AND download_id=?)") {
-		t.Fatalf("020's earlier-import lookup plan:\n%s", plan)
+	for _, want := range []string{
+		"SEARCH d USING INDEX idx_download_jobs_download (client_id=? AND download_id=?)",
+		"SEARCH s USING COVERING INDEX sqlite_autoindex_m020_spellings_1 (client_id=? AND download_key=?)",
+	} {
+		if !strings.Contains(plan, want) {
+			t.Fatalf("020's earlier-import lookup plan:\n%s\nwant %q", plan, want)
+		}
 	}
 }
 
