@@ -272,6 +272,48 @@ func TestDeleteMovieRefusesARecycleBinInsideTheFolderItDeletes(t *testing.T) {
 	assertContent(t, video, "video")
 }
 
+// A bin spelled with another case than the folder it is in names that
+// folder on a volume that folds case: the delete is refused as for a bin
+// inside the folder, before the catalog changes.
+func TestDeleteMovieRefusesARecycleBinInsideTheFolderItDeletesUnderAnotherCase(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	alias := filepath.Join(filepath.Dir(e.src), strings.ToUpper(filepath.Base(e.src)))
+	if info, err := os.Stat(alias); err != nil || !sameDir(t, info, e.src) {
+		t.Skip("the volume does not fold case")
+	}
+	e.storeRecycleBin(filepath.Join(alias, "bin"))
+	video := e.cataloguedFile()
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil {
+		t.Fatal("DeleteMovie recycled a folder into a bin inside it")
+	}
+	if _, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil {
+		t.Fatalf("movie after a refused delete: %v", err)
+	}
+	assertContent(t, video, "video")
+	if _, err := os.Lstat(filepath.Join(e.src, "bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("bin inside the movie folder: %v; want none made", err)
+	}
+}
+
+// The same file check for a bin spelled with another case than the folder
+// of the file it deletes.
+func TestDeleteMovieFileRefusesARecycleBinInsideTheMoviesFolderUnderAnotherCase(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	alias := filepath.Join(filepath.Dir(e.src), strings.ToUpper(filepath.Base(e.src)))
+	if info, err := os.Stat(alias); err != nil || !sameDir(t, info, e.src) {
+		t.Skip("the volume does not fold case")
+	}
+	e.storeRecycleBin(filepath.Join(alias, ".recycle"))
+	video := e.cataloguedFile()
+	e.assertRefusedBeforeCommit(e.svc.DeleteMovieFile(e.ctx, e.fileID), video)
+}
+
+func sameDir(t *testing.T, info os.FileInfo, dir string) bool {
+	t.Helper()
+	other, err := os.Stat(dir)
+	return err == nil && os.SameFile(info, other)
+}
+
 func TestDeleteMovieFileRefusesToRecycleAFileItCannotRead(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads any file")

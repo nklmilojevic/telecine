@@ -212,7 +212,9 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 			return "", "", err
 		}
 	}
-	if media != "" && within(realBin, media) {
+	// A bind mount or a case alias names a folder by another spelling, so
+	// the folders are compared on disk too.
+	if media != "" && (within(realBin, media) || withinOnDisk(realBin, media)) {
 		return "", fmt.Sprintf("the recycle bin %q is inside %q, which a rescan would catalog again", bin, media), nil
 	}
 	base := root
@@ -231,7 +233,7 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 		return "", "", err
 	}
 	dest := filepath.Join(realBin, rel)
-	if within(dest, target) || media != "" && within(dest, media) {
+	if within(dest, target) || withinOnDisk(dest, target) || media != "" && (within(dest, media) || withinOnDisk(dest, media)) {
 		return "", fmt.Sprintf("the recycle bin %q would keep %q inside the folder being deleted", bin, target), nil
 	}
 	return dest, "", nil
