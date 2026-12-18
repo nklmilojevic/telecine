@@ -444,6 +444,14 @@ func TestDeletingAnotherMovieAtAVerifiedDestinationRuns(t *testing.T) {
 	if r := l.startup(); len(r.Problems) == 0 {
 		t.Fatal("startup trusted an unrelated staged folder without a problem")
 	}
+	// While the movie still points at its destination, its delete is
+	// refused, naming the staging folder recovery kept, not the verified
+	// destination, as the one to look at.
+	l.refusesToDelete(filepath.Join(dest, "Arrival.mkv"), "video")
+	err := l.svc.DeleteMovie(l.ctx, 1, library.DeleteOptions{DeleteFiles: true})
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("kept %q", staging)) || strings.Contains(err.Error(), fmt.Sprintf("kept %q", dest)) {
+		t.Fatalf("delete refused with %v, want it to name %q as the folder recovery kept", err, staging)
+	}
 	first, err := l.svc.GetMovie(l.ctx, 1)
 	if err != nil {
 		t.Fatal(err)

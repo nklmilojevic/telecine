@@ -757,7 +757,7 @@ func RefuseUnverifiedMovieFolder(ctx context.Context, q *sqlc.Queries, id int64,
 	}
 	for _, k := range kept {
 		if k.MediaID == id && k.Kind == string(fsjournal.KindRemoveDir) && k.Dst != "" && (k.Dst == filepath.Clean(path) || sameFile(k.Dst, path)) {
-			return fmt.Errorf("%w: movie %d's folder %q is one recovery of an interrupted move of movie %d kept and could not verify; change movie %d's path once it is resolved", ErrInvalidRootFolder, id, k.Dst, k.MediaID, id)
+			return fmt.Errorf("%w: recovery of an interrupted move of movie %d to %q kept %q, which it could not verify, while movie %d's catalog folder is still %q; change movie %d's path once it is resolved", ErrInvalidRootFolder, k.MediaID, k.Dst, k.Src, id, path, id)
 		}
 		for _, p := range checked {
 			if !overlaps(p.path, k.Src) {
