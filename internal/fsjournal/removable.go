@@ -94,8 +94,11 @@ func Unremovable(root string, sameMountAs MountCheck) (string, error) {
 // at path stops the journal changing it, or "".
 func flagged(path string) (string, error) {
 	pinned, err := pinnedByFlags(path)
-	if err != nil || !pinned {
-		return "", err
+	if err != nil {
+		return "", fmt.Errorf("inspect removal flags on %q: %w", path, err)
+	}
+	if !pinned {
+		return "", nil
 	}
 	return fmt.Sprintf("%q is immutable or append-only", path), nil
 }

@@ -181,3 +181,31 @@ func TestDeleteEpisodeFileAcceptsADeleteWhoseRemovalWaitsForRecovery(t *testing.
 		t.Fatalf("episode after recovery: %v; want it gone", err)
 	}
 }
+
+// The 202 of an unfinished TV delete tells the client the record left the
+// catalog and its disk removal waits for recovery, not that all is done.
+func TestAnUnfinishedTVDeleteSaysTheDiskRemovalWaitsForRecovery(t *testing.T) {
+	for name, target := range map[string]func(u unfinishedTVDelete) string{
+		"series": func(u unfinishedTVDelete) string {
+			return fmt.Sprintf("/api/v3/series/%d?deleteFiles=true", u.series.ID)
+		},
+		"episode file": func(u unfinishedTVDelete) string { return fmt.Sprintf("/api/v3/episodefile/%d", u.fileID) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newUnfinishedTVDeleteServer(t)
+			rec := u.do(t, http.MethodDelete, target(u))
+			assertUnfinishedTVDelete(t, rec)
+			var body struct {
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"deleted from the catalog", "waits for recovery"} {
+				if !strings.Contains(body.Message, want) {
+					t.Fatalf("202 message %q; want it to say %q", body.Message, want)
+				}
+			}
+		})
+	}
+}

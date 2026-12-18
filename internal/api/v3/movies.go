@@ -750,13 +750,17 @@ func (s *Server) handleMovieEditorDelete(w http.ResponseWriter, r *http.Request)
 		DeleteFiles:        req.DeleteFiles != nil && *req.DeleteFiles,
 		AddImportExclusion: req.AddImportExclusion != nil && *req.AddImportExclusion,
 	}
+	var deleted []string
 	var unfinished []error
 	for _, movieID := range req.MovieIDs {
 		err := s.library.DeleteMovie(r.Context(), movieID, opts)
-		if errors.Is(err, library.ErrDeleteUnfinished) {
+		switch {
+		case err == nil:
+			deleted = append(deleted, fmt.Sprintf("movie %d", movieID))
+		case errors.Is(err, library.ErrDeleteUnfinished):
 			unfinished = append(unfinished, fmt.Errorf("movie %d: %w", movieID, err))
-		} else if err != nil && !errors.Is(err, library.ErrMovieNotFound) {
-			writeError(w, http.StatusInternalServerError, batchFailure(fmt.Sprintf("movie %d", movieID), err, unfinished), s.redactor)
+		case !errors.Is(err, library.ErrMovieNotFound):
+			writeError(w, http.StatusInternalServerError, batchFailure(fmt.Sprintf("movie %d", movieID), err, deleted, unfinished), s.redactor)
 			return
 		}
 	}
@@ -1257,13 +1261,17 @@ func (s *Server) handleBulkDeleteMovieFiles(w http.ResponseWriter, r *http.Reque
 	}
 
 	ctx := r.Context()
+	var deleted []string
 	var unfinished []error
 	for _, id := range req.MovieFileIDs {
 		err := s.library.DeleteMovieFile(ctx, id)
-		if errors.Is(err, library.ErrDeleteUnfinished) {
+		switch {
+		case err == nil:
+			deleted = append(deleted, fmt.Sprintf("movie file %d", id))
+		case errors.Is(err, library.ErrDeleteUnfinished):
 			unfinished = append(unfinished, fmt.Errorf("movie file %d: %w", id, err))
-		} else if err != nil && !errors.Is(err, library.ErrMovieFileNotFound) {
-			writeError(w, http.StatusInternalServerError, batchFailure(fmt.Sprintf("movie file %d", id), err, unfinished), s.redactor)
+		case !errors.Is(err, library.ErrMovieFileNotFound):
+			writeError(w, http.StatusInternalServerError, batchFailure(fmt.Sprintf("movie file %d", id), err, deleted, unfinished), s.redactor)
 			return
 		}
 	}
@@ -2288,10 +2296,13 @@ func (s *Server) writeDeleteUnfinished(w http.ResponseWriter, err error) {
 }
 
 // batchFailure is the message of a batch delete that stopped at item with
-// err, naming what earlier items already removed from the catalog without
-// finishing on disk.
-func batchFailure(item string, err error, unfinished []error) string {
+// err, naming the earlier items it deleted and those it removed from the
+// catalog without finishing on disk.
+func batchFailure(item string, err error, deleted []string, unfinished []error) string {
 	msg := fmt.Sprintf("%s: %v", item, err)
+	if len(deleted) > 0 {
+		msg += "; deleted before it: " + strings.Join(deleted, ", ")
+	}
 	if len(unfinished) > 0 {
 		msg += "; deleted from the catalog before it, but not yet from disk: " + errors.Join(unfinished...).Error()
 	}

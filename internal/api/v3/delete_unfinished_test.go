@@ -35,17 +35,22 @@ type unfinishedDeletes struct {
 	paths  []string
 	movies string
 	fail   *atomic.Bool
+	// failUnder, when set, limits the fault to hold folders below it.
+	failUnder *atomic.Pointer[string]
 }
 
 func newUnfinishedDeleteServer(t *testing.T) unfinishedDeletes {
 	t.Helper()
-	u := unfinishedDeletes{fail: &atomic.Bool{}}
+	u := unfinishedDeletes{fail: &atomic.Bool{}, failUnder: &atomic.Pointer[string]{}}
 	u.fail.Store(true)
 	srv, _ := newTestServer(t, func(sc *ServerConfig, _ *bytes.Buffer) {
 		lib, err := library.NewService(library.ServiceConfig{
 			Store: sc.Store, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
 			FS: hookfs.New(func(op, from, _ string) error {
 				if op == "mkdir" && strings.Contains(from, fsjournal.HoldDirPrefix) && u.fail.Load() {
+					if under := u.failUnder.Load(); under != nil && !strings.HasPrefix(from, *under+string(filepath.Separator)) {
+						return nil
+					}
 					return errors.New("injected I/O error")
 				}
 				return nil
@@ -301,4 +306,93 @@ func TestDeletingAMovieSubtitleOutsideEveryRootFolderIsAConflict(t *testing.T) {
 		t.Fatalf("subtitle delete outside the roots = %d %s; want 409 naming the root folder", resp.Code, resp.Body)
 	}
 	assertOnDisk(t, sidecar, true)
+}
+
+// addMovieWithFile catalogues a second movie in u's root folder with one
+// file on disk, and returns the file's id and path.
+func (u unfinishedDeletes) addMovieWithFile(t *testing.T, title string, tmdbID int64) (int64, string) {
+	t.Helper()
+	ctx := context.Background()
+	q := u.srv.store.WriteQueries()
+	first, err := q.GetMovie(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(u.movies, title)
+	if err := os.MkdirAll(folder, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	movie, err := q.CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: tmdbID, Title: title, Year: 1997,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: folder, RootFolderPath: u.movies, QualityProfileID: first.QualityProfileID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(folder, title+".mkv")
+	if err := os.WriteFile(path, []byte("video"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	f, err := q.CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie.ID, RelativePath: title + ".mkv", Path: path, Size: 5, DateAdded: now, QualityJson: "{}", LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f.ID, path
+}
+
+// A batch that deletes one file cleanly, leaves the next for recovery and
+// stops at a third names both earlier files, so the client learns of
+// every record already gone, and not a missing id it never had.
+func TestBulkDeleteMovieFilesThatStopsNamesTheFilesItDeletedCleanly(t *testing.T) {
+	u := newUnfinishedDeleteServer(t)
+	arrival := filepath.Dir(u.paths[0])
+	u.failUnder.Store(&arrival)
+	contactID, contactPath := u.addMovieWithFile(t, "Contact", 686)
+	resp := doJSON(t, u.srv, http.MethodDelete, "/api/v3/moviefile/bulk", movieFileListRequest{MovieFileIDs: []int64{99999, contactID, u.ids[0], u.ids[1]}})
+	var body ErrorResource
+	if resp.Code != http.StatusInternalServerError || json.Unmarshal(resp.Body.Bytes(), &body) != nil {
+		t.Fatalf("bulk delete = %d %s; want 500", resp.Code, resp.Body)
+	}
+	for _, want := range []string{fmt.Sprintf("movie file %d", contactID), fmt.Sprintf("movie file %d:", u.ids[0]), fmt.Sprintf("movie file %d:", u.ids[1])} {
+		if !strings.Contains(body.Message, want) {
+			t.Fatalf("bulk delete message %q; want it to name %q", body.Message, want)
+		}
+	}
+	if strings.Contains(body.Message, "99999") {
+		t.Fatalf("bulk delete message %q names an id that was never catalogued", body.Message)
+	}
+	for _, id := range []int64{contactID, u.ids[0]} {
+		if resp := doJSON(t, u.srv, http.MethodGet, fmt.Sprintf("/api/v3/moviefile/%d", id), nil); resp.Code != http.StatusNotFound {
+			t.Fatalf("movie file %d after bulk delete = %d; want 404", id, resp.Code)
+		}
+	}
+	if resp := doJSON(t, u.srv, http.MethodGet, fmt.Sprintf("/api/v3/moviefile/%d", u.ids[1]), nil); resp.Code != http.StatusOK {
+		t.Fatalf("movie file %d the batch stopped at = %d; want 200", u.ids[1], resp.Code)
+	}
+	assertOnDisk(t, contactPath, false)
+	assertOnDisk(t, u.paths[0], true)
+}
+
+// An unfinished delete does not end the batch: a later file of another
+// movie is still deleted, from the catalog and from disk.
+func TestBulkDeleteMovieFilesGoesOnPastAnUnfinishedDelete(t *testing.T) {
+	u := newUnfinishedDeleteServer(t)
+	arrival := filepath.Dir(u.paths[0])
+	u.failUnder.Store(&arrival)
+	contactID, contactPath := u.addMovieWithFile(t, "Contact", 686)
+	assertUnfinishedDelete(t, doJSON(t, u.srv, http.MethodDelete, "/api/v3/moviefile/bulk", movieFileListRequest{MovieFileIDs: []int64{u.ids[0], contactID}}))
+	for _, id := range []int64{u.ids[0], contactID} {
+		if resp := doJSON(t, u.srv, http.MethodGet, fmt.Sprintf("/api/v3/moviefile/%d", id), nil); resp.Code != http.StatusNotFound {
+			t.Fatalf("movie file %d after bulk delete = %d; want 404 before recovery", id, resp.Code)
+		}
+	}
+	assertOnDisk(t, u.paths[0], true)
+	assertOnDisk(t, contactPath, false)
+	u.recover(t)
+	assertOnDisk(t, u.paths[0], false)
 }

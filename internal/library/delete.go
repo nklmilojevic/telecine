@@ -240,9 +240,10 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 // recyclable returns why the files of target could not reach dest in the
 // recycle bin once the catalog forgets them, or "": a file the service
 // cannot read to verify or copy; a folder in the bin a file goes to that
-// the service cannot add to; or, where a file is copied because the bin
+// the service cannot add to and flush; or, where a file is copied because the bin
 // folder it goes to is on another mount, too little room on that mount for
-// the copies it gets.
+// the copies it gets, or too few inodes for them and the folders the bin
+// lacks.
 func (d deletion) recyclable(bin, dest, target string) (string, error) {
 	srcInfo, err := os.Lstat(filepath.Dir(target))
 	if err != nil {
@@ -264,7 +265,9 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 	}
 	places := make(map[string]place)
 	need := make(map[uint64]uint64)
-	avail := make(map[uint64]uint64)
+	inodes := make(map[uint64]uint64)
+	vols := make(map[uint64]volume)
+	added := make(map[string]bool)
 	placeOf := func(dir string) (place, error) {
 		if p, ok := places[dir]; ok {
 			return p, nil
@@ -286,7 +289,11 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 			}
 			if !same || vol.dev != srcVol.dev {
 				p.vol = &vol
-				avail[vol.dev] = vol.avail
+				vols[vol.dev] = vol
+				for d := dir; d != existing && !added[d]; d = filepath.Dir(d) {
+					added[d] = true
+					inodes[vol.dev]++
+				}
 			}
 		}
 		places[dir] = p
@@ -309,7 +316,7 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 		if reason = p.reason; reason != "" {
 			return filepath.SkipAll
 		}
-		if unix.Access(path, unix.R_OK) != nil {
+		if unix.Faccessat(unix.AT_FDCWD, path, unix.R_OK, unix.AT_EACCESS) != nil {
 			reason = fmt.Sprintf("cannot read %q to recycle it", path)
 			return filepath.SkipAll
 		}
@@ -319,6 +326,7 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 				return err
 			}
 			need[p.vol.dev] += uint64(info.Size()) //nolint:gosec // a file size is never negative
+			inodes[p.vol.dev]++
 		}
 		return nil
 	})
@@ -326,8 +334,14 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 		return reason, err
 	}
 	for dev, n := range need {
-		if n > avail[dev] {
-			return fmt.Sprintf("the recycle bin %q has %d bytes free, not the %d its copy needs", bin, avail[dev], n), nil
+		if n > vols[dev].avail {
+			return fmt.Sprintf("the recycle bin %q has %d bytes free, not the %d its copy needs", bin, vols[dev].avail, n), nil
+		}
+	}
+	for dev, n := range inodes {
+		// A filesystem that allocates inodes as it goes reports none at all.
+		if v := vols[dev]; v.files > 0 && n > v.freeFiles {
+			return fmt.Sprintf("the recycle bin %q has %d free inodes, not the %d its copy needs", bin, v.freeFiles, n), nil
 		}
 	}
 	return "", nil
@@ -339,7 +353,7 @@ var sameMountAs fsjournal.MountCheck = fsjournal.SameMount
 
 // writableTowards returns the nearest existing folder of dir, and why the
 // service could not create dir or add entries to it: that folder must be
-// one it can write and search.
+// one it can write and search, and read, which flushing it takes.
 func writableTowards(dir string) (string, string) {
 	for d := dir; ; d = filepath.Dir(d) {
 		info, err := os.Stat(d)
@@ -347,8 +361,8 @@ func writableTowards(dir string) (string, string) {
 			if !info.IsDir() {
 				return d, fmt.Sprintf("%q in the recycle bin is not a folder", d)
 			}
-			if unix.Access(d, unix.W_OK|unix.X_OK) != nil {
-				return d, fmt.Sprintf("cannot add to %q in the recycle bin without write and search access to it", d)
+			if unix.Faccessat(unix.AT_FDCWD, d, unix.R_OK|unix.W_OK|unix.X_OK, unix.AT_EACCESS) != nil {
+				return d, fmt.Sprintf("cannot add to %q in the recycle bin without read, write and search access to it", d)
 			}
 			return d, ""
 		}

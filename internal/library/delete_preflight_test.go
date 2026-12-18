@@ -478,3 +478,75 @@ func TestDeleteMovieFileDeletesAFileInTheMoviesFolderOnceItsStoredRootIsGone(t *
 	e.assertForgotten()
 	assertGone(t, video)
 }
+
+// A copy to a bin on another filesystem takes an inode for each folder it
+// adds there and one for the file: one free inode is not enough when the
+// movie's folder is new to the bin.
+func TestDeleteMovieFileRefusesARecycleBinOnAnotherFilesystemWithoutInodesForItsFolder(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	if err := os.Mkdir(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.storeRecycleBin(bin)
+	library.FakeVolumes(t, func(path string) (uint64, uint64, uint64, uint64) {
+		if strings.HasPrefix(path, bin) {
+			return 2, 1 << 30, 100, 1 // another filesystem with one free inode
+		}
+		return 1, 1 << 30, 100, 100
+	})
+	video := e.cataloguedFile()
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "inodes") {
+		t.Fatalf("DeleteMovieFile = %v, want a refusal for inodes", err)
+	}
+	e.assertRefusedBeforeCommit(err, video)
+}
+
+// The folder the copy adds and the file it copies are all the inodes it
+// takes.
+func TestDeleteMovieFileRecyclesToAnotherFilesystemWithInodesForItsFolderAndFile(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	if err := os.Mkdir(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.storeRecycleBin(bin)
+	library.FakeVolumes(t, func(path string) (uint64, uint64, uint64, uint64) {
+		if strings.HasPrefix(path, bin) {
+			return 2, 1 << 30, 100, 2
+		}
+		return 1, 1 << 30, 100, 100
+	})
+	video := e.cataloguedFile()
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile = %v", err)
+	}
+	assertContent(t, filepath.Join(bin, filepath.Base(filepath.Dir(video)), filepath.Base(video)), "video")
+}
+
+// The journal flushes the bin folder a file goes to, which takes a handle
+// it can read: a write-and-search-only folder there is refused before the
+// catalog forgets the file.
+func TestDeleteMovieFileRefusesARecycleBinFolderItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any folder")
+	}
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	video := e.cataloguedFile()
+	folder := filepath.Join(bin, filepath.Base(filepath.Dir(video)))
+	if err := os.MkdirAll(folder, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(folder, 0o330); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(folder, 0o750) })
+	e.storeRecycleBin(bin)
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "read") {
+		t.Fatalf("DeleteMovieFile = %v, want a refusal for read access to the bin", err)
+	}
+	e.assertRefusedBeforeCommit(err, video)
+}

@@ -729,9 +729,12 @@ func (g *Group) Intend(ctx context.Context) error {
 	}
 	err = g.j.withTx(ctx, func(q *sqlc.Queries) error {
 		// Another group's open op may be about to publish to a target.
-		reserved, err := openRecycleTargets(ctx, q)
-		if err != nil {
-			return err
+		var reserved map[string]bool
+		var err error
+		if slices.ContainsFunc(g.ops, func(o *op) bool { return o.recycle != "" }) {
+			if reserved, err = openRecycleTargets(ctx, q); err != nil {
+				return err
+			}
 		}
 		for i, o := range g.ops {
 			o.seq = int64(i + 1)

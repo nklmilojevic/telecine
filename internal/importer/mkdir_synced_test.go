@@ -106,3 +106,30 @@ func TestMkdirAllSyncedAcceptsAnExistingDirUnderASearchOnlyParent(t *testing.T) 
 		t.Fatalf("existing bin under a search-only parent: %v", err)
 	}
 }
+
+// An ancestor above the bin's parent that the service may search but not
+// read is passed when the new directory's ancestors are flushed.
+func TestMkdirAllSyncedPassesASearchOnlyAncestorAboveTheParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(base, "srv")
+	bin := filepath.Join(parent, "readable", "recycle")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o750) })
+	if err := importer.MkdirAllSynced(fsjournal.OS{}, bin); err != nil {
+		t.Fatalf("bin below a readable folder under a search-only ancestor: %v", err)
+	}
+	if info, err := os.Stat(bin); err != nil || !info.IsDir() {
+		t.Fatalf("bin = %v, %v", info, err)
+	}
+}

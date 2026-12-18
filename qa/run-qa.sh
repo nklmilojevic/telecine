@@ -93,7 +93,6 @@ READY_JSON="${READY_LINE#READY }"
 echo "[qa] Sandbox ready: ${READY_JSON}"
 
 export QA_CONTROL_URL="http://127.0.0.1:${CONTROL_PORT}"
-export QA_READY_JSON="${READY_JSON}"
 export QA_TELECINE_BIN="${TELECINE_BIN}"
 export QA_DATA_DIR="${WORK_DIR}/config"
 

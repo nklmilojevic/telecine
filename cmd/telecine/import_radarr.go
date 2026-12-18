@@ -185,8 +185,11 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 		return opts.beforeWrite(resolved)
 	}
 	if opts.dryRun || !opts.preserveAPIKey {
-		if !opts.dryRun && opts.beforeWrite != nil {
-			resolved, _, _, err := resolveTelecineImportConfig(opts, lookupEnv, true)
+		preflighted := !opts.dryRun && opts.beforeWrite != nil
+		var resolved config.Config
+		if preflighted {
+			var err error
+			resolved, _, _, err = resolveTelecineImportConfig(opts, lookupEnv, true)
 			if err != nil {
 				return config.Config{}, config.Config{}, "", nil, err
 			}
@@ -195,7 +198,13 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 			}
 		}
 		cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, opts.dryRun)
-		return cfg, base, path, func() {}, err
+		if err == nil && preflighted && cfg.DBPath != resolved.DBPath {
+			err = errors.New("database path changed during import setup; retry the import")
+		}
+		if err != nil {
+			return config.Config{}, config.Config{}, "", nil, err
+		}
+		return cfg, base, path, func() {}, nil
 	}
 	resolved, _, _, err := resolveTelecineImportConfig(opts, lookupEnv, true)
 	if err != nil {

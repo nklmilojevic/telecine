@@ -32,14 +32,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if opts.TargetStore != nil {
 		effectiveTargetPath = opts.TargetStore.Path()
 	}
-	if strings.TrimSpace(opts.FromDB) != "" && effectiveTargetPath != "" {
-		same, err := isSameSQLiteFile(opts.FromDB, effectiveTargetPath)
-		if err != nil {
-			return nil, redactErr(opts.Redactor, fmt.Errorf("compare source and target DB paths: %w", err))
-		}
-		if same {
-			return nil, redactErr(opts.Redactor, errors.New("source Sonarr DB and target Telecine DB refer to the same file"))
-		}
+	if err := CheckSourceIsNotTarget(opts.FromDB, effectiveTargetPath); err != nil {
+		return nil, redactErr(opts.Redactor, err)
 	}
 
 	var snap Snapshot
@@ -68,6 +62,22 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, redactErr(opts.Redactor, err)
 	}
 	return rep, nil
+}
+
+// CheckSourceIsNotTarget refuses a source Sonarr DB that is the target
+// Telecine DB's file. Either path empty passes.
+func CheckSourceIsNotTarget(fromDB, targetDB string) error {
+	if strings.TrimSpace(fromDB) == "" || targetDB == "" {
+		return nil
+	}
+	same, err := isSameSQLiteFile(fromDB, targetDB)
+	if err != nil {
+		return fmt.Errorf("compare source and target DB paths: %w", err)
+	}
+	if same {
+		return errors.New("source Sonarr DB and target Telecine DB refer to the same file")
+	}
+	return nil
 }
 
 func isSameSQLiteFile(a, b string) (bool, error) {
