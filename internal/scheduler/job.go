@@ -752,7 +752,7 @@ type grabListing struct {
 }
 
 // list lists the client for the item under the grab's ID. A listing that
-// fails, or does not show the item, finds nothing.
+// fails, or does not show the item, finds nothing, which confirms no job.
 func (l *grabListing) list(ctx context.Context, g submittedGrab) {
 	l.listed = true
 	if g.client == nil {
@@ -787,8 +787,9 @@ var errGrabConflict = errors.New("the download client named this grab like a dow
 // replaced (removed, and the release added again) is not, and the grab
 // gets its own job for the new item. Telling which needs a listing, done
 // outside the transaction: without one, grabJob fails with
-// errGrabNeedsListing. A listing that does not show the item cannot tell,
-// and the bound job stands for the grab, as one the client still has.
+// errGrabNeedsListing. Only a listing that shows the job's own item under
+// the ID makes the bound job the grab's; one that fails, or does not show
+// the item yet, gives the grab its own job, which the next listing binds.
 //
 // since is when the grab began, before the client was asked to add it. A
 // poll that listed the new item before the grab was recorded created an
@@ -840,8 +841,12 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 			if !listing.listed {
 				return sqlc.DownloadJob{}, errGrabNeedsListing
 			}
-			if listing.found && listing.generation != job.Generation {
-				// The client replaced the job's item: the grab is the new one.
+			if !listing.found || listing.generation != job.Generation {
+				// The client does not list the job's item under the ID: it
+				// replaced it, or the new item is not listed yet, or the
+				// listing failed. The grab gets its own job, which the
+				// next listing binds to whatever item the client has; one
+				// the client never adds ends.
 				continue
 			}
 		}

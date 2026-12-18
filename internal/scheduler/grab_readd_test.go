@@ -40,3 +40,36 @@ func TestAGrabReaddedUnderTheIDOfALiveJobGetsItsOwnJob(t *testing.T) {
 		})
 	}
 }
+
+// A re-added item the client does not list yet when the grab is recorded
+// (its listing shows neither the old item nor the new one) is the grab's
+// too: the grab gets its own job, which the next listing binds to the new
+// item, rather than standing on the old job it cannot confirm.
+func TestAGrabReaddedBeforeTheClientListsItGetsItsOwnJob(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			title := m.title("1080p.BluRay.x264", 1)
+			w.client.addedID = goldenHash(title)
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
+			w.mustPoll()
+			// The old item is gone and the new one not listed yet.
+			w.list()
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			readded := w.item(title, download.ItemStatusDownloading, w.at(time.Hour))
+			w.list(readded)
+			w.mustPoll()
+			gen := download.Generation(w.client.Config().Kind, readded)
+			rows := w.rows(fmt.Sprintf(`SELECT origin FROM download_jobs WHERE generation = %q`, gen))
+			if len(rows) != 1 || fmt.Sprint(rows[0]["origin"]) != "grab" {
+				t.Fatalf("jobs of the re-added item %v, want the grab's own job; all jobs %v", rows,
+					w.rows(`SELECT id, origin, state, generation FROM download_jobs`))
+			}
+		})
+	}
+}
