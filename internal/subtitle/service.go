@@ -880,6 +880,13 @@ func (s *Service) DeleteMovieSubtitle(ctx context.Context, movieID int64, subPat
 		return err
 	}
 	defer lock.Unlock()
+	// A movie deleted while this waited is not found, even while the
+	// recovery of its files still fails.
+	if _, err := s.store.ReadQueries().GetMovie(ctx, movieID); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("load movie %d: %w", movieID, err)
+	}
 	if err := s.settleBeforeDelete(ctx, lock); err != nil {
 		return err
 	}
@@ -927,6 +934,16 @@ func (s *Service) DeleteEpisodeSubtitle(ctx context.Context, episodeID int64, su
 		return err
 	}
 	defer lock.Unlock()
+	// An episode deleted, or moved to another series, while this waited
+	// is not found under this lock, even while the recovery of its
+	// series' files still fails.
+	if now, err := s.store.ReadQueries().GetEpisode(ctx, episodeID); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("load episode %d: %w", episodeID, err)
+	} else if now.SeriesID != ep.SeriesID {
+		return fmt.Errorf("%w: episode %d moved to another series", ErrStaleMediaFile, episodeID)
+	}
 	if err := s.settleBeforeDelete(ctx, lock); err != nil {
 		return err
 	}
