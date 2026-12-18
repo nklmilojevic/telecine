@@ -353,3 +353,64 @@ func TestWithoutANoReplaceRenameAMadeDirectoryNeverReplacesOneMadeMeanwhile(t *t
 		t.Fatalf("the other directory was replaced or removed: %+v, want %+v", got, squatter)
 	}
 }
+
+// A recycle copy cut short between creating its staging file and recording
+// its inode leaves an empty file at the name it recorded. When the held
+// file changed before recovery, recovery keeps the file, and removes that
+// empty staging file: the op is closed, and the sweep of stale temp files
+// does not reach a bin outside the roots recovery starts with.
+func TestARefusedRecycleRemovesTheEmptyStagingFileItRecorded(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/M/old.mkv", []byte("old"))
+	e.ffs.WriteFile("/recycle/.keep", nil)
+	j := fsjournal.New(e.st, e.fs, fsjournal.WithRoots("/library", "/downloads", "/recycle"))
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove("/library/M/old.mkv", fsjournal.RecycleTo("/recycle"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The bin is on another mount, so the old file is copied there.
+	e.fs.armAlways("exdev-into", "/recycle")
+	op := opOfKind(t, e.st, "remove")
+	tmp := fsjournal.OpTempPath(op.RecycleTo, op.ID)
+	// The copy records its staging name, then cannot open the held file.
+	e.fs.arm("emfile", op.HoldPath)
+	if _, err := g.Finish(ctx); err == nil {
+		t.Fatal("finish copied a held file it could not open")
+	}
+	var rec string
+	if err := e.st.ReaderDB().QueryRowContext(ctx, `SELECT recycle_identity FROM file_ops WHERE id = ?`, op.ID).Scan(&rec); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rec, filepath.Base(tmp)) {
+		t.Fatalf("recorded recycle copy %q, want its staging name %q", rec, tmp)
+	}
+	// A crash after the staging file was made, before its inode was
+	// recorded, and the held file is rewritten before the restart.
+	e.ffs.WriteFile(tmp, nil)
+	e.ffs.WriteFile(op.HoldPath, []byte("rewritten"))
+	e.lock.Unlock()
+	report, err := e.j.Recover(ctx)
+	if err != nil || !problemsAt(report, "/library/M/old.mkv") {
+		t.Fatalf("recover: %v %+v, want the rewritten file kept", err, report.Problems)
+	}
+	if e.content("/library/M/old.mkv") != sha("rewritten") {
+		t.Fatal("the rewritten file is not back at its path")
+	}
+	if _, ok := e.ffs.Tree()[tmp]; ok {
+		t.Fatalf("the empty staging file %q was left in the bin", tmp)
+	}
+	if got := opOfKind(t, e.st, "remove").Status; got != "aborted" {
+		t.Fatalf("remove op %s, want aborted", got)
+	}
+}

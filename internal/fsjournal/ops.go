@@ -1568,6 +1568,15 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 			}
 			if kept {
 				result = statusAborted
+				// A copy into the bin the refusal cut short is the op's to
+				// remove: once the op is closed nothing records it. One that
+				// cannot be removed yet leaves the op open for a retry.
+				if o.recycle != "" {
+					if err := j.removeRecycleTemp(o); err != nil {
+						report.Problems[len(report.Problems)-1].Retry = true
+						return pending(err)
+					}
+				}
 			}
 		}
 		if err := j.finish(ctx, o, result); err != nil {
