@@ -682,6 +682,11 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		updated := edit(*existing)
 
 		if err := s.library.ValidateMovieUpdate(ctx, updated, moveFiles); err != nil {
+			if errors.Is(err, library.ErrMovieMoveFailed) {
+				// Refused before anything moved: the request, not the server.
+				writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+				return
+			}
 			s.writeMovieMutationError(w, err, MovieResource{
 				ID:               updated.ID,
 				TMDBID:           updated.TMDBID,

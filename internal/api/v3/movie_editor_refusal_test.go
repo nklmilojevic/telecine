@@ -206,7 +206,7 @@ func TestMovieEditorRefusesABulkMoveBeforeMovingWhenALaterDestinationIsTaken(t *
 
 	moveFiles := true
 	resp := doJSON(t, srv, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{MovieIDs: ids, RootFolderPath: &rootB, MoveFiles: &moveFiles})
-	if resp.Code < 400 || !bytes.Contains(resp.Body.Bytes(), []byte("already exists")) {
+	if resp.Code != http.StatusBadRequest || !bytes.Contains(resp.Body.Bytes(), []byte("already exists")) {
 		t.Fatalf("bulk move = %d %s; want a refusal naming the taken destination", resp.Code, resp.Body)
 	}
 	for i, id := range ids {
@@ -274,7 +274,7 @@ func TestMovieEditorRefusesABulkMoveOfTwoMoviesToOneFolder(t *testing.T) {
 
 	moveFiles := true
 	resp := doJSON(t, srv, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{MovieIDs: ids, RootFolderPath: &rootC, MoveFiles: &moveFiles})
-	if resp.Code < 400 {
+	if resp.Code != http.StatusBadRequest || !bytes.Contains(resp.Body.Bytes(), []byte("would both move to")) {
 		t.Fatalf("bulk move = %d %s; want the shared destination refused", resp.Code, resp.Body)
 	}
 	for i, id := range ids {
