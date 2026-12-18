@@ -380,7 +380,10 @@ func (c *blackholeClient) scanWatchDir(dir, category string) ([]DownloadItem, er
 			AddedAt:      added,
 		})
 		if partial {
-			items[len(items)-1].Status, items[len(items)-1].CanMoveFiles = ItemStatusDownloading, false
+			// How far a downloader is, the folder does not say: none of it
+			// counts as done.
+			it := &items[len(items)-1]
+			it.Status, it.CanMoveFiles, it.RemainingSize = ItemStatusDownloading, false, it.TotalSize
 		}
 	}
 

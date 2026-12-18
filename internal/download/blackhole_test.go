@@ -141,6 +141,10 @@ func TestBlackholeTestAddScanAndRemove(t *testing.T) {
 			if it.Status != ItemStatusDownloading || it.CanMoveFiles || !it.CanBeRemoved {
 				t.Fatalf("partial item state: %+v, want downloading and not movable", it)
 			}
+			// Its progress is unknown: none of its bytes count as done.
+			if it.TotalSize == 0 || it.RemainingSize != it.TotalSize {
+				t.Fatalf("partial item sizes: %+v, want all of a nonempty size remaining", it)
+			}
 			continue
 		}
 		if it.Status != ItemStatusCompleted || !it.CanMoveFiles || !it.CanBeRemoved {
