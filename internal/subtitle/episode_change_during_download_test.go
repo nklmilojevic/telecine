@@ -250,6 +250,78 @@ func TestAnEpisodeSubtitleWaitsForAnUnfinishedRenameToSettle(t *testing.T) {
 	}
 }
 
+// A rename cut short before the download started leaves no video at the
+// catalogued path. The rename is settled before the provider is asked, and
+// the restored video itself is the baseline: a catalog size that was never
+// the file's own, as a migration may record, does not refuse it.
+func TestAnEpisodeSubtitleStartedAfterAnUnfinishedRenameUsesTheRestoredVideo(t *testing.T) {
+	ctx := context.Background()
+	f := newPausedEpisodeDownload(t)
+	if _, err := f.st.WriterDB().ExecContext(ctx, `UPDATE episode_files SET size = 999`); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(filepath.Dir(f.video), "Severance - S01E01 - Good News About Hell.mkv")
+	lock, err := fsjournal.LockMedia(ctx, f.st, fsjournal.Series(f.seriesID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := f.svc.sidecarJournal(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Rename(f.video, moved)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The process stops here: the catalog never learns of the move.
+	lock.Unlock()
+
+	sub, err := f.download(t, func() {})
+	if err != nil {
+		t.Fatalf("DownloadForEpisode: %v", err)
+	}
+	want := filepath.Join(filepath.Dir(f.video), "Severance.S01E01.en.srt")
+	if sub.Path != want {
+		t.Fatalf("subtitle at %q, want %q beside the restored video", sub.Path, want)
+	}
+	if got, err := os.ReadFile(want); err != nil || string(got) != pausedEpisodeSRT {
+		t.Fatalf("subtitle = %q, %v", got, err)
+	}
+}
+
+// Another file of the same length renamed over the video while the
+// subtitle downloads is another release, though no size differs: the
+// subtitle is refused and the sidecar at the path is left as it is.
+func TestAnEpisodeSubtitleIsRefusedForAnEqualSizeReplacementRenamedOverTheVideo(t *testing.T) {
+	f := newPausedEpisodeDownload(t)
+	existing := filepath.Join(filepath.Dir(f.video), "Severance.S01E01.en.srt")
+	if err := os.WriteFile(existing, []byte("the current release's"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.download(t, func() {
+		staged := f.video + ".incoming"
+		if err := os.WriteFile(staged, []byte("EPISODE"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(staged, f.video); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !errors.Is(err, ErrStaleMediaFile) {
+		t.Fatalf("DownloadForEpisode = %v, want ErrStaleMediaFile", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "the current release's" {
+		t.Fatalf("the sidecar = %q, %v; want it untouched", got, err)
+	}
+}
+
 // A rename cut short whose rollback cannot put a subtitle back, because
 // another file has taken its old name, keeps the subtitle at its new
 // name. The download whose settle rolled it back is refused and names

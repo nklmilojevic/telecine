@@ -1247,12 +1247,24 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 	info, err := os.Stat(target.VideoPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
+		info = nil
 	case err != nil:
 		return DiskSubtitle{}, fmt.Errorf("stat video: %w", err)
 	case !info.Mode().IsRegular():
 		return DiskSubtitle{}, ErrNoMediaFile
 	default:
 		videoSize = info.Size()
+	}
+	// An episode's video as it was before the provider download: the file
+	// the subtitle is for. One a rename cut short has moved is settled
+	// first, so the baseline is always a file on disk, never the catalog.
+	var episodeVideo os.FileInfo
+	if !isMovie {
+		if episodeVideo = info; episodeVideo == nil {
+			if episodeVideo, err = s.settledEpisodeVideo(ctx, target); err != nil {
+				return DiskSubtitle{}, err
+			}
+		}
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1375,13 +1387,10 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 			if !info.Mode().IsRegular() {
 				return ErrNoMediaFile
 			}
-			// The video on disk too: one replaced in place, with no rescan
-			// to tell the catalog, is another release.
-			wantSize := videoSize
-			if wantSize < 0 {
-				wantSize = target.FileSize
-			}
-			if info.Size() != wantSize || latestTarget.SeriesID != target.SeriesID || latestTarget.FileSize != target.FileSize || (target.EpisodeFileID > 0 && latestTarget.EpisodeFileID != target.EpisodeFileID) {
+			// The video on disk too: one replaced, in place or by another
+			// file renamed over it, with no rescan to tell the catalog, is
+			// another release. A journaled rename keeps the file itself.
+			if !sameVideo(info, episodeVideo) || latestTarget.SeriesID != target.SeriesID || latestTarget.FileSize != target.FileSize || (target.EpisodeFileID > 0 && latestTarget.EpisodeFileID != target.EpisodeFileID) {
 				return fmt.Errorf("%w: episode file changed during download", ErrStaleMediaFile)
 			}
 			target = latestTarget
@@ -2089,4 +2098,42 @@ func boolToInt(b bool) int64 {
 		return 1
 	}
 	return 0
+}
+
+// settledEpisodeVideo settles the series of target, whose video is not at
+// its catalogued path, as a rename cut short leaves it, and returns the
+// video the episode then has. The episode must still name the same file.
+func (s *Service) settledEpisodeVideo(ctx context.Context, target SearchTarget) (os.FileInfo, error) {
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Unlock()
+	if err := s.settleMedia(ctx, lock); err != nil {
+		return nil, err
+	}
+	latest, _, _, err := s.buildEpisodeTarget(ctx, target.EpisodeID)
+	if err != nil {
+		return nil, err
+	}
+	if latest.SeriesID != target.SeriesID || latest.FileSize != target.FileSize || (target.EpisodeFileID > 0 && latest.EpisodeFileID != target.EpisodeFileID) {
+		return nil, fmt.Errorf("%w: episode file changed before download", ErrStaleMediaFile)
+	}
+	info, err := os.Stat(latest.VideoPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNoMediaFile
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stat settled video: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, ErrNoMediaFile
+	}
+	return info, nil
+}
+
+// sameVideo reports whether now and was describe one video, unchanged
+// between them: the same file, size and modification time.
+func sameVideo(now, was os.FileInfo) bool {
+	return was != nil && os.SameFile(now, was) && now.Size() == was.Size() && now.ModTime().Equal(was.ModTime())
 }
