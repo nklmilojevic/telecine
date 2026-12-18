@@ -130,13 +130,28 @@ SELECT j.id, j.client_id, j.download_id, j.movie_id,
 FROM download_jobs j
 WHERE j.id IN (SELECT job_id FROM m023_repairs);
 
+-- Every spelling of each client download ID, by its key: a job's
+-- earlier generation may be spelled with a tab or newline it lacks, or
+-- the other way round.
+CREATE TEMP TABLE m023_spellings (
+    client_id    INTEGER NOT NULL,
+    download_key TEXT    NOT NULL,
+    download_id  TEXT    NOT NULL,
+    PRIMARY KEY (client_id, download_key, download_id)
+);
+
+INSERT OR IGNORE INTO m023_spellings (client_id, download_key, download_id)
+SELECT client_id, upper(trim(download_id, ' ' || char(9) || char(10) || char(13))), download_id FROM download_jobs;
+
 UPDATE m023_jobs SET after = (
     SELECT max(o.imported) FROM (
         SELECT CASE WHEN substr(d.imported_at, 20, 1) = '.'
                 THEN substr(d.imported_at, 1, 19) || '.' || substr(substr(d.imported_at, 21, length(d.imported_at) - 21) || '000000000', 1, 9)
                 ELSE substr(d.imported_at, 1, 19) || '.000000000' END AS imported
         FROM download_jobs d
-        WHERE d.client_id = m023_jobs.client_id AND d.download_id = m023_jobs.download_id AND d.id <> m023_jobs.job_id
+        WHERE d.client_id = m023_jobs.client_id AND d.id <> m023_jobs.job_id
+          AND d.download_id IN (SELECT s.download_id FROM m023_spellings s
+              WHERE s.client_id = m023_jobs.client_id AND s.download_key = upper(trim(m023_jobs.download_id, ' ' || char(9) || char(10) || char(13))))
           AND d.imported_at IS NOT NULL AND d.imported_at <> ''
     ) o
     WHERE o.imported < m023_jobs.until_at
@@ -174,6 +189,7 @@ SET indexer = coalesce((SELECT json_extract(h.data_json, '$.indexer') FROM histo
 WHERE id IN (SELECT m.job_id FROM m023_jobs m WHERE m.history_id IS NOT NULL);
 
 DROP TABLE m023_jobs;
+DROP TABLE m023_spellings;
 DROP TABLE m023_grabs;
 DROP TABLE m023_repairs;
 

@@ -319,3 +319,25 @@ func TestMigration020MatchesAGrabToAJobWhoseIDCarriesATabOrNewline(t *testing.T)
 		t.Fatalf("jobs after 020 = %v, want %v", got, want)
 	}
 }
+
+// Two jobs of one client download ID, one spelled with a tab and a
+// newline and one without, are generations of one download: whichever
+// came later takes no grab from before the earlier one's import.
+func TestMigration020BoundsAGenerationAcrossSpellingsOfItsID(t *testing.T) {
+	for _, later := range []string{`char(9) || 'NZB1' || char(10)`, `'NZB1'`} {
+		earlier := `'NZB1'`
+		if later == earlier {
+			earlier = `char(9) || 'NZB1' || char(10)`
+		}
+		got := migrate020(t, `
+			INSERT INTO download_jobs (id, client_id, download_id, client_download_id, generation, origin, media_type, series_id, state, grab_json, indexer, added_at, created_at, updated_at, imported_at) VALUES
+				(1, 1, `+earlier+`, 'nzb1', 'g1', 'grab', 'series', 20, 'imported', '{"title":"Own"}', 'Own', 't', 't', 't', '2026-12-01T01:00:00Z'),
+				(2, 1, `+later+`, 'nzb1', 'g2', 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't', '2026-12-03T01:00:00Z');
+			INSERT INTO history (series_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+				(20, 'Severance.First', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","indexer":"First"}', '2026-12-01T00:00:00Z');
+		`)
+		if want := []string{"1 Own Own", "2  "}; !slices.Equal(got, want) {
+			t.Fatalf("later job spelled %s: jobs after 020 = %v, want %v", later, got, want)
+		}
+	}
+}
