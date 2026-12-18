@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -416,23 +417,62 @@ func notInBin(w *World, name, content string) ([]Problem, error) {
 
 // stillCatalogued is, for a delete the crash left before its commit, the
 // file rows of the parent: each video still has its row at its path, and
-// for a series the episode still links to it.
+// for a series the episode its name says, and only that one, still links
+// to it, and no other episode links to a file.
 func stillCatalogued(ctx context.Context, st *store.Store, table string, paths []string) ([]Problem, error) {
 	var problems []Problem
 	for _, p := range paths {
-		q := `SELECT COUNT(*) FROM movie_files WHERE path = ?`
 		if table == "series" {
-			q = `SELECT COUNT(*) FROM episode_files f JOIN episodes e ON e.episode_file_id = f.id WHERE f.path = ?`
+			linked, err := linkedEpisodes(ctx, st, `SELECT e.season_number, e.episode_number FROM episode_files f JOIN episodes e ON e.episode_file_id = f.id WHERE f.path = ? ORDER BY 1, 2`, p)
+			if err != nil {
+				return nil, err
+			}
+			want := episodeNumbers.FindString(filepath.Base(p))
+			if len(linked) != 1 || !strings.EqualFold(linked[0], want) {
+				problems = append(problems, Problem{filepath.Base(p), fmt.Sprintf("episodes %v link to it while the parent is still catalogued, want %s alone", linked, want)})
+			}
+			continue
 		}
 		var n int
-		if err := st.ReaderDB().QueryRowContext(ctx, q, p).Scan(&n); err != nil {
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM movie_files WHERE path = ?`, p).Scan(&n); err != nil {
 			return nil, err
 		}
 		if n == 0 {
-			problems = append(problems, Problem{filepath.Base(p), "its file row (and episode link) is gone while the parent is still catalogued"})
+			problems = append(problems, Problem{filepath.Base(p), "its file row is gone while the parent is still catalogued"})
+		}
+	}
+	if table == "series" {
+		linked, err := linkedEpisodes(ctx, st, `SELECT season_number, episode_number FROM episodes WHERE episode_file_id IS NOT NULL ORDER BY 1, 2`)
+		if err != nil {
+			return nil, err
+		}
+		if len(linked) != len(paths) {
+			problems = append(problems, Problem{table, fmt.Sprintf("episodes %v link to files, want only the %d of the catalogued videos", linked, len(paths))})
 		}
 	}
 	return problems, nil
+}
+
+// episodeNumbers finds the season and episode in a video's name.
+var episodeNumbers = regexp.MustCompile(`(?i)S\d+E\d+`)
+
+// linkedEpisodes runs a query of season and episode numbers and spells
+// each as S01E01.
+func linkedEpisodes(ctx context.Context, st *store.Store, query string, args ...any) ([]string, error) {
+	rows, err := st.ReaderDB().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var season, episode int
+		if err := rows.Scan(&season, &episode); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("S%02dE%02d", season, episode))
+	}
+	return out, rows.Err()
 }
 
 // folderInPlaceWhileCatalogued is a BeforeRecovery check of the folder
