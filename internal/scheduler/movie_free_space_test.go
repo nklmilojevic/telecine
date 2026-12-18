@@ -364,8 +364,10 @@ func TestAMovieGrabRefusesAReserveBeyondTheByteRange(t *testing.T) {
 	if grabbed, err := svc.SearchMovies(ctx, []int64{movie.ID}, false); grabbed != 0 || !errors.Is(err, scheduler.ErrInsufficientDiskSpace) || !strings.Contains(err.Error(), movie.Title) {
 		t.Fatalf("search = %d, %v; want no grab and the reserve refused for %s", grabbed, err, movie.Title)
 	}
-	if res, err := svc.RssSync(ctx); res.Grabbed != 0 {
-		t.Fatalf("RSS = %+v, %v; want no grab", res, err)
+	if res, err := svc.RssSync(ctx); err != nil || res.Grabbed != 0 ||
+		!strings.Contains(strings.Join(res.GrabErrors, "; "), "exceeds the supported range") ||
+		!strings.Contains(strings.Join(res.GrabErrors, "; "), movie.Title) {
+		t.Fatalf("RSS = %+v, %v; want no grab and the reserve refused for %s", res, err, movie.Title)
 	}
 	if added := client.snapshotAdded(); len(added) != 0 {
 		t.Fatalf("grabbed %v under a reserve beyond the byte range", added)

@@ -132,9 +132,10 @@ func TestRescanMoviesReportsWhatItsRecoveryKept(t *testing.T) {
 	// The replaced file changes before its retirement runs.
 	writeFile(t, old, "the replaced file, edited since")
 
-	_, err = w.svc.RescanMovies(ctx, []int64{w.movie.ID})
-	if err == nil || !strings.Contains(err.Error(), "kept") || !strings.Contains(err.Error(), filepath.Base(old)) {
-		t.Fatalf("RescanMovies = %v; want the file recovery kept reported", err)
+	n, err := w.svc.RescanMovies(ctx, []int64{w.movie.ID})
+	kept, ok := err.(*scheduler.RescanKept)
+	if n != 1 || !ok || !strings.Contains(kept.Error(), "kept") || !strings.Contains(kept.Error(), filepath.Base(old)) {
+		t.Fatalf("RescanMovies = %d, %v; want one rescanned movie and the file recovery kept reported", n, err)
 	}
 	if got := readFile(t, old); got != "the replaced file, edited since" {
 		t.Fatalf("replaced file after the rescan = %q", got)

@@ -724,6 +724,13 @@ func TestTVMovePackRetryInstallsEveryEpisodeWithItsSubtitle(t *testing.T) {
 					if !linked.EpisodeFileID.Valid {
 						t.Fatalf("E%02d before the blocked episode is not linked", i+1)
 					}
+					// Its sources were moved, so the retry starts from a
+					// partly moved pack.
+					for _, src := range []string{ep.vid, ep.sub} {
+						if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("E%02d source %s before the blocked episode = %v, want moved", i+1, src, err)
+						}
+					}
 					continue
 				}
 				if _, err := os.Stat(ep.vid); err != nil {
@@ -831,13 +838,15 @@ func TestTVJobsOfTwoUsenetClientsSharingADownloadIDAreScopedToTheirClient(t *tes
 	dl2 := &mockDownloadClient{
 		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Kind: domain.DownloadClientKindNZBGet, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
 	}
-	// Each client reports its own generation; removal needs that generation's import record.
-	added1, added2 := now.Add(-2*time.Hour), now.Add(-time.Hour)
+	// Both clients report the same completion time, so the download ID and
+	// the generation collide, and only the client tells their jobs apart;
+	// removal needs that client's import record.
+	addedAt := now.Add(-time.Hour)
 	seedTVGrab(t, st, epRows[0].SeriesID, clientRow1.ID, "42", "Severance.S01E01.1080p.WEB-DL.x264-NZB1", epRows[0].ID)
 	seedTVGrab(t, st, epRows[1].SeriesID, clientRow2.ID, "42", "Severance.S01E02.1080p.WEB-DL.x264-NZB2", epRows[1].ID)
 	dl1.setItems(download.DownloadItem{
 		DownloadID:   "42",
-		AddedAt:      &added1,
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01E01.1080p.WEB-DL.x264-NZB1",
 		Category:     "tv",
 		Protocol:     domain.ProtocolUsenet,
@@ -878,7 +887,7 @@ func TestTVJobsOfTwoUsenetClientsSharingADownloadIDAreScopedToTheirClient(t *tes
 	// Now client 2 finishes E02 under the SAME numeric ID "42".
 	dl2.setItems(download.DownloadItem{
 		DownloadID:   "42",
-		AddedAt:      &added2,
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01E02.1080p.WEB-DL.x264-NZB2",
 		Category:     "tv",
 		Protocol:     domain.ProtocolUsenet,
