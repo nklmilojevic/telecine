@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -779,8 +780,15 @@ func TestRescanMovie(t *testing.T) {
 // A series root registered inside the movie's folder is not the movie's:
 // a rescan neither catalogues the episodes there as movie files nor drops
 // a row whose file is there, while the movie's own video beside it is
-// found.
+// found. On a filesystem that ignores case, a row that spells its file in
+// another case than the folder does is left alone too.
 func TestRescanMovieLeavesASeriesRootInsideItsFolderAlone(t *testing.T) {
+	for _, otherCase := range []bool{false, true} {
+		t.Run(fmt.Sprintf("otherCase=%v", otherCase), func(t *testing.T) { rescanLeavesASeriesRootAlone(t, otherCase) })
+	}
+}
+
+func rescanLeavesASeriesRootAlone(t *testing.T, otherCase bool) {
 	requireFFmpeg(t)
 	ctx := context.Background()
 	env := setupTestEnv(t)
@@ -802,6 +810,13 @@ func TestRescanMovieLeavesASeriesRootInsideItsFolderAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 		generateTestVideo(t, p, 2, oldTime)
+	}
+	if otherCase {
+		spelled := filepath.Join(env.movie.Path, "tv", "show", "show s01e02.mkv")
+		if _, err := os.Stat(spelled); err != nil {
+			t.Skip("the filesystem is case-sensitive")
+		}
+		listed = spelled
 	}
 	rel, err := filepath.Rel(env.movie.Path, listed)
 	if err != nil {
