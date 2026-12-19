@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -153,6 +154,22 @@ func (s *Service) buildIndexerClient(cfg domain.IndexerConfig, proxies []domain.
 	return indexer.NewClient(cfg, indexer.WithHTTPClient(httpClient), indexer.WithClock(s.nowFn))
 }
 
+// errGrabNotRecorded is a grab the client accepted whose job was not
+// recorded: the client has the release, so a search tries no other
+// release for its target. The next poll tracks the item as it finds it.
+var errGrabNotRecorded = errors.New("the download client accepted the release, but its grab was not recorded")
+
+// notRecorded is err, a submitted grab's failure to be recorded, marked
+// errGrabNotRecorded, unless the client added nothing new for it: a grab
+// of a release it has failed, or one it named like a download of another
+// target, after which the next release is tried.
+func notRecorded(err error) error {
+	if err == nil || errors.Is(err, errGrabOfFailedDownload) || errors.Is(err, errGrabConflict) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errGrabNotRecorded, err)
+}
+
 // grabRecord is what a submitted grab's history rows and job record.
 type grabRecord struct {
 	now                          time.Time
@@ -237,7 +254,7 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 	}
 	r, err := s.recordOf(domain.MediaTypeMovie, g, release, quality, langs, extra)
 	if err != nil {
-		return domain.TrackedDownload{}, err
+		return domain.TrackedDownload{}, notRecorded(err)
 	}
 	now := r.now
 	// The grab is a job from here on, recorded with its history row.
@@ -264,7 +281,7 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		return s.refuseFailedDownload(job)
 	})
 	if err != nil {
-		return domain.TrackedDownload{}, err
+		return domain.TrackedDownload{}, notRecorded(err)
 	}
 
 	td := domain.NewTrackedDownload(downloadID, clientCfg.ID, release.Title, release.Protocol, now)
@@ -434,7 +451,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	}
 	r, err := s.recordOf(domain.MediaTypeSeries, g, release, quality, langs, extra)
 	if err != nil {
-		return TrackedTVDownload{}, err
+		return TrackedTVDownload{}, notRecorded(err)
 	}
 	now := r.now
 	// The grab is a job from here on, recorded with its history rows.
@@ -491,7 +508,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 		return nil
 	})
 	if err != nil {
-		return TrackedTVDownload{}, err
+		return TrackedTVDownload{}, notRecorded(err)
 	}
 
 	tvTD := TrackedTVDownload{

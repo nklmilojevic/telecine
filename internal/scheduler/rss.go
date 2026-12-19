@@ -120,6 +120,10 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 					break
 				} else if !errors.Is(grabErr, errGrabOfFailedDownload) {
 					res.GrabErrors = append(res.GrabErrors, grabErr.Error())
+					if errors.Is(grabErr, errGrabNotRecorded) {
+						// The client has this release: no other is tried.
+						break
+					}
 				}
 			}
 		}

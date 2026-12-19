@@ -377,6 +377,10 @@ func (s *Service) setJobMessage(ctx context.Context, job sqlc.DownloadJob, title
 // import committed but whose file cleanup has not finished.
 const importCleanupUnfinished = "Import cleanup unfinished"
 
+// importKeptPart titles the message of an imported job whose download
+// holds what the import did not take: the import is not whole.
+const importKeptPart = "Import blocked"
+
 func hasMessage(job sqlc.DownloadJob, title string) bool {
 	return slices.ContainsFunc(jobs.DetailsOf(job).Messages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == title })
 }
@@ -435,20 +439,20 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	}
 	cleanup := flagged || open > 0
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
-	if !cleanup && !remove {
-		if !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported &&
-			job.Generation != "" && download.Generation(p.cfg.Kind, item) == job.Generation &&
-			job.ImportedAt.Valid && now.Sub(jobTime(job.ImportedAt.String)) < remarkWindow &&
-			!strings.EqualFold(strings.TrimSpace(item.Category), postImport) {
-			// Still listed by this poll as this job's own item, of its
-			// generation, so not marked: a candidate to tell again. The
-			// poll's listing is a snapshot, so the client is rechecked
-			// before it is told, as for a fresh import. Only for
-			// remarkWindow after the import, so a mark that keeps failing
-			// is not sent forever, and imports older than a post-import
-			// category set since are left alone.
-			mark = true
-		}
+	// Still listed by this poll as this job's own item, of its generation,
+	// so not marked: a candidate to tell again. The poll's listing is a
+	// snapshot, so the client is rechecked before it is told, as for a
+	// fresh import. Only for remarkWindow after the import, so a mark that
+	// keeps failing is not sent forever, and imports older than a
+	// post-import category set since are left alone. An import that kept
+	// part of the download is not whole, and is never told, as on its own
+	// poll: it says so, or, its warning never written, its whole import
+	// cannot be proven below.
+	remark := !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported && !hasMessage(job, importKeptPart) &&
+		job.Generation != "" && download.Generation(p.cfg.Kind, item) == job.Generation &&
+		job.ImportedAt.Valid && now.Sub(jobTime(job.ImportedAt.String)) < remarkWindow &&
+		!strings.EqualFold(strings.TrimSpace(item.Category), postImport)
+	if !cleanup && !remove && !remark {
 		return s.noRemoval(ctx, p.cfg, job, now)
 	}
 	if !a.loaded(job) {
@@ -464,6 +468,15 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	if err != nil {
 		return err
 	}
+	if !cleanup && !remove {
+		// A later mark is told only for an import proven whole, as a
+		// removal would prove it, whatever named its targets.
+		if unfinished == nil && proof == nil {
+			proof = a.proveWhole(ctx, p, lock, job, item)
+		}
+		mark = unfinished == nil && proof == nil
+		return s.noRemoval(ctx, p.cfg, job, now)
+	}
 	if cleanup {
 		if unfinished != nil {
 			p.res.Blocked++
@@ -472,7 +485,15 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		}
 		if !fresh {
 			p.res.Imported++
-			mark = !noop
+			// Told only for an import proven whole, as a later mark is:
+			// an import whose cleanup failed never wrote whether it kept
+			// part of the download. Removal below still needs its own
+			// proof.
+			whole := proof
+			if whole == nil {
+				whole = a.proveWhole(ctx, p, lock, job, item)
+			}
+			mark = !noop && whole == nil
 		}
 		if flagged {
 			if job, err = s.setJobMessage(ctx, job, importCleanupUnfinished, nil, now); err != nil {
@@ -900,6 +921,15 @@ func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, 
 		job, err := s.blockJob(ctx, job, title, msg, now)
 		return job, false, err
 	}
+	if hasMessage(job, importKeptPart) {
+		// A block's message says nothing of the import that starts now.
+		// Left on a job this import leaves imported, before its own
+		// messages are written, it would read as a kept part.
+		var err error
+		if job, err = s.setJobMessage(ctx, job, importKeptPart, nil, now); err != nil {
+			return job, false, err
+		}
+	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
 		// An import this process did not finish: the journal recovered
 		// it. It starts again.
@@ -929,7 +959,7 @@ func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, 
 			// Everything targeted is in the library, but the download
 			// holds what the import did not take: it stays, and says why.
 			p.res.Blocked++
-			job, err := s.setJobMessages(ctx, job, append(message("Import blocked", out.keepErr.Error()), out.kept...), now)
+			job, err := s.setJobMessages(ctx, job, append(message(importKeptPart, out.keepErr.Error()), out.kept...), now)
 			return job, false, err
 		}
 		p.res.Imported++

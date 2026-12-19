@@ -247,6 +247,11 @@ func (a *movieAdapter) proveRemoval(context.Context, *clientPoll, *fsjournal.Med
 	return nil
 }
 
+// proveWhole: settle proved the movie download whole.
+func (a *movieAdapter) proveWhole(context.Context, *clientPoll, *fsjournal.MediaLock, sqlc.DownloadJob, download.DownloadItem) error {
+	return nil
+}
+
 // proveMovieImport checks, under the movie's lock, that the import of an
 // imported job still stands: the movie has a catalogued file on disk with
 // its recorded size, and no file operation, refused source removal or

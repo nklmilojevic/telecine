@@ -55,6 +55,19 @@ FROM download_jobs j
 WHERE j.queue_id IS NULL
 ORDER BY j.id;
 
+-- name: ListDownloadJobsWithoutWireID :many
+SELECT id, client_id, download_id FROM download_jobs WHERE wire_id IS NULL ORDER BY id;
+
+-- name: SetDownloadJobWireID :exec
+UPDATE download_jobs SET wire_id = sqlc.arg(wire_id) WHERE id = sqlc.arg(id) AND wire_id IS NULL;
+
+-- name: ListDownloadJobsByWireID :many
+-- The jobs whose wire ID is wire_id, in the order the v0.4.0 queue listed
+-- live jobs (ListLiveDownloadJobs).
+SELECT id, client_id, download_id, state FROM download_jobs
+WHERE wire_id = sqlc.arg(wire_id)
+ORDER BY rtrim(added_at, 'Z'), id;
+
 -- name: DownloadJobQueueIDTaken :one
 SELECT EXISTS (SELECT 1 FROM download_jobs WHERE queue_id = sqlc.arg(queue_id)) AS taken;
 

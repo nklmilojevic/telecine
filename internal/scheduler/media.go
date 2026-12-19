@@ -49,6 +49,10 @@ type mediaAdapter interface {
 	// returned no removal error, the proof that the client may delete the
 	// item now. Removal needs both to pass.
 	proveRemoval(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error
+	// proveWhole is proveRemoval for telling the client the import
+	// finished rather than deleting the item: the download holds nothing
+	// the import did not take, whatever named its targets.
+	proveWhole(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error
 
 	// importUnfinished: a client failure is not acted on while true;
 	// false does not veto it.

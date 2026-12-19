@@ -1,6 +1,8 @@
 package scheduler_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -106,6 +108,139 @@ func TestAGrabWhoseListingFailsRecordsNothing(t *testing.T) {
 			}
 			if n := count(`SELECT id FROM history WHERE event_type = 'grabbed'`); n != historyBefore {
 				t.Fatalf("grabs in history %d, want %d", n, historyBefore)
+			}
+		})
+	}
+}
+
+// acceptingClient names its next adds by ids, in turn, and fails every
+// listing once failing is set.
+type acceptingClient struct {
+	*goldenClient
+	ids     []string
+	failing bool
+}
+
+func (c *acceptingClient) Add(ctx context.Context, req download.AddRequest) (string, error) {
+	id, err := c.goldenClient.Add(ctx, req)
+	if err == nil && len(c.ids) > 0 {
+		id, c.ids = c.ids[0], c.ids[1:]
+	}
+	return id, err
+}
+
+func (c *acceptingClient) GetItems(ctx context.Context) ([]download.DownloadItem, error) {
+	if c.failing {
+		return nil, errors.New("client unreachable")
+	}
+	return c.goldenClient.GetItems(ctx)
+}
+
+// A search whose first release the client accepts, under the ID of a job
+// bound to an item, while the listing that tells which item it is fails,
+// tries no other release for the same target, nor searches it again for a
+// batch naming it twice: the client has the first, and a second would be a
+// second download of it. A movie search reports the grab not recorded.
+func TestASearchTriesNoOtherReleaseAfterTheClientAcceptedOne(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		m    goldenMedia
+		rss  bool
+	}{{"movie", goldenMovie, false}, {"tv", goldenTV, false}, {"movie rss", goldenMovie, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := tc.m
+			w := newGoldenWorld(t, m)
+			c := &acceptingClient{goldenClient: w.client}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			other := "Unrelated.Home.Video.2020.1080p"
+			w.list(w.item(other, download.ItemStatusDownloading, w.at(0)))
+			w.mustPoll()
+			if bound := w.rows(`SELECT generation FROM download_jobs WHERE generation <> ''`); len(bound) != 1 {
+				t.Fatalf("jobs %v, want the other item's bound job", w.rows(`SELECT * FROM download_jobs`))
+			}
+			// Later than the poll, so its job is not one the grab adopts.
+			w.clock.Lock()
+			w.now = w.now.Add(time.Minute)
+			w.clock.Unlock()
+			first, alternative := m.title("1080p.BluRay.x264", 1), m.title("1080p.WEB-DL.x264", 1)
+			c.ids = []string{goldenHash(other)}
+			c.failing = true
+			w.indexer.offer(goldenFeedItem(w, first), goldenFeedItem(w, alternative))
+			var grabbed int
+			switch {
+			case tc.rss:
+				res, _ := w.svc.RssSync(w.ctx)
+				grabbed = res.Grabbed
+			case m.name == "movie":
+				// Named twice in the batch: searched once.
+				var err error
+				grabbed, err = w.svc.SearchMovies(w.ctx, []int64{w.movie.ID, w.movie.ID}, true)
+				if err == nil || !strings.Contains(err.Error(), "client unreachable") {
+					t.Errorf("search = %d, %v; want the grab that was not recorded reported", grabbed, err)
+				}
+			default:
+				eps := w.rows(`SELECT id FROM episodes WHERE season_number = 1 AND episode_number = 1`)
+				id, ok := int64(0), len(eps) == 1
+				if ok {
+					id, ok = eps[0]["id"].(int64)
+				}
+				if !ok {
+					t.Fatalf("episodes %v, want S01E01", eps)
+				}
+				grabbed, _ = w.svc.SearchEpisodes(w.ctx, []int64{id}, true)
+			}
+			added := addedTitles(w.client.snapshotAdded())
+			if len(added) != 1 || !strings.HasPrefix(added[0], first+" ") {
+				t.Fatalf("added %v, grabbed %d; want only the first release submitted", added, grabbed)
+			}
+		})
+	}
+}
+
+// A release the client names like another target's live download, which
+// it lists, added nothing for this target: the search tries the next one.
+func TestASearchTriesTheNextReleaseAfterAConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		m    goldenMedia
+		rss  bool
+	}{{"movie", goldenMovie, false}, {"tv", goldenTV, false}, {"movie rss", goldenMovie, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := tc.m
+			w := newGoldenWorld(t, m)
+			c := &acceptingClient{goldenClient: w.client}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			other := "Unrelated.Home.Video.2020.1080p"
+			w.list(w.item(other, download.ItemStatusDownloading, w.at(0)))
+			w.mustPoll()
+			w.clock.Lock()
+			w.now = w.now.Add(time.Minute)
+			w.clock.Unlock()
+			first, alternative := m.title("1080p.BluRay.x264", 1), m.title("1080p.WEB-DL.x264", 1)
+			c.ids = []string{goldenHash(other)}
+			w.indexer.offer(goldenFeedItem(w, first), goldenFeedItem(w, alternative))
+			switch {
+			case tc.rss:
+				_, _ = w.svc.RssSync(w.ctx)
+			case m.name == "movie":
+				_, _ = w.svc.SearchMovies(w.ctx, []int64{w.movie.ID}, true)
+			default:
+				eps := w.rows(`SELECT id FROM episodes WHERE season_number = 1 AND episode_number = 1`)
+				id, ok := int64(0), len(eps) == 1
+				if ok {
+					id, ok = eps[0]["id"].(int64)
+				}
+				if !ok {
+					t.Fatalf("episodes %v, want S01E01", eps)
+				}
+				_, _ = w.svc.SearchEpisodes(w.ctx, []int64{id}, true)
+			}
+			added := addedTitles(w.client.snapshotAdded())
+			if len(added) != 2 || !strings.HasPrefix(added[1], alternative+" ") {
+				t.Fatalf("added %v, want the alternative submitted after the conflict", added)
+			}
+			if got := w.rows(fmt.Sprintf(`SELECT id FROM download_jobs WHERE release_title = %q`, alternative)); len(got) != 1 {
+				t.Fatalf("jobs %v, want the alternative's grab recorded", w.rows(`SELECT release_title, origin FROM download_jobs`))
 			}
 		})
 	}

@@ -449,6 +449,13 @@ func (s *Service) evaluateAndGrabTVReleases(
 				// a blocklisted one: the next release is tried.
 				grabErrs = append(grabErrs, gerr)
 			}
+			if errors.Is(gerr, errGrabNotRecorded) {
+				// The client has this release: no other is tried for
+				// its episodes.
+				for _, ep := range d.RemoteEpisode.Episodes {
+					newlyGrabbed[ep.ID] = struct{}{}
+				}
+			}
 			continue
 		}
 

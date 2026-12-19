@@ -22,7 +22,7 @@ var writesJobs = regexp.MustCompile(`(?is)\b(update(\s+or\s+\w+)?|insert\s+(or\s
 // details a job shows, a grab's adoption of the external job a poll made
 // for its item, which must not touch its lifecycle, and the queue ID a job
 // is given once.
-var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "SetDownloadJobDetails", "SetDownloadJobPlan", "AdoptExternalDownloadJobAsGrab", "SetDownloadJobQueueID"}
+var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "SetDownloadJobDetails", "SetDownloadJobPlan", "AdoptExternalDownloadJobAsGrab", "SetDownloadJobQueueID", "SetDownloadJobWireID"}
 
 // lifecycleQueries may write the lifecycle columns; the others may not.
 var lifecycleQueries = []string{"CreateDownloadJob", "TransitionDownloadJob"}
@@ -36,6 +36,7 @@ var displayColumns = map[string][]string{
 	"AdoptExternalDownloadJobAsGrab": {"origin", "movie_id", "series_id", "episode_ids", "season_number", "release_title",
 		"indexer", "quality_json", "grab_json", "updated_at"},
 	"SetDownloadJobQueueID": {"queue_id"},
+	"SetDownloadJobWireID":  {"wire_id"},
 }
 
 // displayUpdate is the only statement shape a non-lifecycle writer may

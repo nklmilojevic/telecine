@@ -84,6 +84,11 @@ func Create(ctx context.Context, q *sqlc.Queries, n New, now time.Time) (sqlc.Do
 	if clientID == "" {
 		clientID = strings.TrimSpace(n.DownloadID)
 	}
+	// Jobs made before queue IDs were stored get theirs first, among
+	// themselves, before this one is given its own.
+	if err := AssignQueueIDs(ctx, q); err != nil {
+		return sqlc.DownloadJob{}, err
+	}
 	job, err := q.CreateDownloadJob(ctx, sqlc.CreateDownloadJobParams{
 		ClientID: n.ClientID, DownloadID: downloadID, ClientDownloadID: clientID, Generation: n.Generation,
 		Origin: string(n.Origin), MediaType: string(n.MediaType),

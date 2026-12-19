@@ -379,6 +379,16 @@ func (a *tvAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.M
 // proveRemoval proves the whole import for the folder the client would
 // delete.
 func (a *tvAdapter) proveRemoval(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error {
+	return a.proveEpisodes(ctx, p, lock, job, item, false)
+}
+
+// proveWhole proves the whole import for telling the client: an external
+// download's episodes, named by its title or files, count too.
+func (a *tvAdapter) proveWhole(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error {
+	return a.proveEpisodes(ctx, p, lock, job, item, true)
+}
+
+func (a *tvAdapter) proveEpisodes(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem, forMark bool) error {
 	source, err := a.s.resolveDownloadSource(ctx, p.clientHost, p.allowedDirs, item)
 	if err != nil {
 		return err
@@ -386,7 +396,7 @@ func (a *tvAdapter) proveRemoval(ctx context.Context, p *clientPoll, lock *fsjou
 	seriesID := lock.Media().ID
 	return a.imp.ProveEpisodeDownload(ctx, lock, importer.EpisodeRemoval{
 		JobID: job.ID, SeriesID: seriesID, SeriesDir: a.s.resolveTVSeriesDir(ctx, a.state.seriesByID[seriesID], a.settings.tvNaming),
-		Source: source, ClientTitle: item.Title,
+		Source: source, ClientTitle: item.Title, ForMark: forMark,
 	})
 }
 

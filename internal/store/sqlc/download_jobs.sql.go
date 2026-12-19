@@ -23,7 +23,7 @@ WHERE download_jobs.id = ?10 AND origin = 'external'
     AND plan_json = '{}'
     AND (movie_id IS NULL OR movie_id IS ?1)
     AND (series_id IS NULL OR series_id IS ?2)
-RETURNING id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id
+RETURNING id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id, wire_id
 `
 
 type AdoptExternalDownloadJobAsGrabParams struct {
@@ -91,6 +91,7 @@ func (q *Queries) AdoptExternalDownloadJobAsGrab(ctx context.Context, arg AdoptE
 		&i.RemovedAt,
 		&i.ClientDownloadID,
 		&i.QueueID,
+		&i.WireID,
 	)
 	return i, err
 }
@@ -119,7 +120,7 @@ INSERT INTO download_jobs (
     episode_ids, season_number, release_title, protocol, indexer, quality_json,
     size, output_path, grab_json, state, added_at, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id
+RETURNING id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id, wire_id
 `
 
 type CreateDownloadJobParams struct {
@@ -200,6 +201,7 @@ func (q *Queries) CreateDownloadJob(ctx context.Context, arg CreateDownloadJobPa
 		&i.RemovedAt,
 		&i.ClientDownloadID,
 		&i.QueueID,
+		&i.WireID,
 	)
 	return i, err
 }
@@ -255,7 +257,7 @@ func (q *Queries) DownloadJobQueueIDTaken(ctx context.Context, queueID sql.NullI
 }
 
 const getDownloadJob = `-- name: GetDownloadJob :one
-SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id FROM download_jobs WHERE id = ?
+SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id, wire_id FROM download_jobs WHERE id = ?
 `
 
 func (q *Queries) GetDownloadJob(ctx context.Context, id int64) (DownloadJob, error) {
@@ -290,12 +292,13 @@ func (q *Queries) GetDownloadJob(ctx context.Context, id int64) (DownloadJob, er
 		&i.RemovedAt,
 		&i.ClientDownloadID,
 		&i.QueueID,
+		&i.WireID,
 	)
 	return i, err
 }
 
 const getDownloadJobByGeneration = `-- name: GetDownloadJobByGeneration :one
-SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id FROM download_jobs
+SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id, wire_id FROM download_jobs
 WHERE client_id = ? AND download_id = ? AND generation = ? AND generation <> ''
 `
 
@@ -337,12 +340,13 @@ func (q *Queries) GetDownloadJobByGeneration(ctx context.Context, arg GetDownloa
 		&i.RemovedAt,
 		&i.ClientDownloadID,
 		&i.QueueID,
+		&i.WireID,
 	)
 	return i, err
 }
 
 const getNewestKnownUnboundDownloadJob = `-- name: GetNewestKnownUnboundDownloadJob :one
-SELECT j.id, j.client_id, j.download_id, j.generation, j.origin, j.media_type, j.movie_id, j.series_id, j.episode_ids, j.season_number, j.release_title, j.protocol, j.indexer, j.quality_json, j.size, j.output_path, j.grab_json, j.state, j.removal, j.plan_json, j.status_messages, j.added_at, j.created_at, j.updated_at, j.imported_at, j.removed_at, j.client_download_id, j.queue_id FROM download_jobs j
+SELECT j.id, j.client_id, j.download_id, j.generation, j.origin, j.media_type, j.movie_id, j.series_id, j.episode_ids, j.season_number, j.release_title, j.protocol, j.indexer, j.quality_json, j.size, j.output_path, j.grab_json, j.state, j.removal, j.plan_json, j.status_messages, j.added_at, j.created_at, j.updated_at, j.imported_at, j.removed_at, j.client_download_id, j.queue_id, j.wire_id FROM download_jobs j
 WHERE j.id = (
     SELECT n.id FROM download_jobs n
     WHERE n.client_id = ?1 AND n.download_id = ?2 AND n.generation = ''
@@ -394,12 +398,13 @@ func (q *Queries) GetNewestKnownUnboundDownloadJob(ctx context.Context, arg GetN
 		&i.RemovedAt,
 		&i.ClientDownloadID,
 		&i.QueueID,
+		&i.WireID,
 	)
 	return i, err
 }
 
 const getOpenUnboundDownloadJob = `-- name: GetOpenUnboundDownloadJob :one
-SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id FROM download_jobs
+SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id, wire_id FROM download_jobs
 WHERE client_id = ? AND download_id = ? AND generation = ''
   AND state IN ('grabbed', 'downloading', 'completed', 'importing', 'import_blocked')
 `
@@ -441,8 +446,52 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 		&i.RemovedAt,
 		&i.ClientDownloadID,
 		&i.QueueID,
+		&i.WireID,
 	)
 	return i, err
+}
+
+const listDownloadJobsByWireID = `-- name: ListDownloadJobsByWireID :many
+SELECT id, client_id, download_id, state FROM download_jobs
+WHERE wire_id = ?1
+ORDER BY rtrim(added_at, 'Z'), id
+`
+
+type ListDownloadJobsByWireIDRow struct {
+	ID         int64  `json:"id"`
+	ClientID   int64  `json:"client_id"`
+	DownloadID string `json:"download_id"`
+	State      string `json:"state"`
+}
+
+// The jobs whose wire ID is wire_id, in the order the v0.4.0 queue listed
+// live jobs (ListLiveDownloadJobs).
+func (q *Queries) ListDownloadJobsByWireID(ctx context.Context, wireID sql.NullInt64) ([]ListDownloadJobsByWireIDRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadJobsByWireID, wireID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDownloadJobsByWireIDRow{}
+	for rows.Next() {
+		var i ListDownloadJobsByWireIDRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClientID,
+			&i.DownloadID,
+			&i.State,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listDownloadJobsWithoutQueueID = `-- name: ListDownloadJobsWithoutQueueID :many
@@ -491,8 +540,41 @@ func (q *Queries) ListDownloadJobsWithoutQueueID(ctx context.Context) ([]ListDow
 	return items, nil
 }
 
+const listDownloadJobsWithoutWireID = `-- name: ListDownloadJobsWithoutWireID :many
+SELECT id, client_id, download_id FROM download_jobs WHERE wire_id IS NULL ORDER BY id
+`
+
+type ListDownloadJobsWithoutWireIDRow struct {
+	ID         int64  `json:"id"`
+	ClientID   int64  `json:"client_id"`
+	DownloadID string `json:"download_id"`
+}
+
+func (q *Queries) ListDownloadJobsWithoutWireID(ctx context.Context) ([]ListDownloadJobsWithoutWireIDRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadJobsWithoutWireID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDownloadJobsWithoutWireIDRow{}
+	for rows.Next() {
+		var i ListDownloadJobsWithoutWireIDRow
+		if err := rows.Scan(&i.ID, &i.ClientID, &i.DownloadID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLiveDownloadJobs = `-- name: ListLiveDownloadJobs :many
-SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id FROM download_jobs
+SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id, wire_id FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
 ORDER BY rtrim(added_at, 'Z'), id
 `
@@ -538,6 +620,7 @@ func (q *Queries) ListLiveDownloadJobs(ctx context.Context) ([]DownloadJob, erro
 			&i.RemovedAt,
 			&i.ClientDownloadID,
 			&i.QueueID,
+			&i.WireID,
 		); err != nil {
 			return nil, err
 		}
@@ -553,7 +636,7 @@ func (q *Queries) ListLiveDownloadJobs(ctx context.Context) ([]DownloadJob, erro
 }
 
 const listQueueDownloadJobs = `-- name: ListQueueDownloadJobs :many
-SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id FROM download_jobs
+SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id, queue_id, wire_id FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
 ORDER BY added_at, id
 `
@@ -596,6 +679,7 @@ func (q *Queries) ListQueueDownloadJobs(ctx context.Context) ([]DownloadJob, err
 			&i.RemovedAt,
 			&i.ClientDownloadID,
 			&i.QueueID,
+			&i.WireID,
 		); err != nil {
 			return nil, err
 		}
@@ -690,6 +774,20 @@ type SetDownloadJobQueueIDParams struct {
 
 func (q *Queries) SetDownloadJobQueueID(ctx context.Context, arg SetDownloadJobQueueIDParams) error {
 	_, err := q.db.ExecContext(ctx, setDownloadJobQueueID, arg.QueueID, arg.ID)
+	return err
+}
+
+const setDownloadJobWireID = `-- name: SetDownloadJobWireID :exec
+UPDATE download_jobs SET wire_id = ?1 WHERE id = ?2 AND wire_id IS NULL
+`
+
+type SetDownloadJobWireIDParams struct {
+	WireID sql.NullInt64 `json:"wire_id"`
+	ID     int64         `json:"id"`
+}
+
+func (q *Queries) SetDownloadJobWireID(ctx context.Context, arg SetDownloadJobWireIDParams) error {
+	_, err := q.db.ExecContext(ctx, setDownloadJobWireID, arg.WireID, arg.ID)
 	return err
 }
 

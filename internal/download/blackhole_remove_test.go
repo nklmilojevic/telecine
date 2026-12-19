@@ -773,6 +773,23 @@ func TestARemovalOutOfDescriptorsIsAFailureThatRemovedNothing(t *testing.T) {
 	wantContent(t, w.item("movie.mkv"), "x")
 }
 
+// Running out of descriptors while telling whether a folder of the item is
+// a mount (opening /proc/self/fdinfo or the folder where statx is denied)
+// is a failure that removed nothing, as any other open is, not a refusal
+// of the item.
+func TestOutOfDescriptorsTellingAMountIsAFailureThatRemovedNothing(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	mountBoundary = func(int, string, uint64) (bool, error) {
+		return false, fmt.Errorf("mount of %q: read /proc/self/fdinfo/9: %w", pinnedItem, unix.EMFILE)
+	}
+	err := w.remove()
+	if !errors.Is(err, ErrRequestFailed) || !errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
+		t.Fatalf("removal: %v, want a failure that removed nothing", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+}
+
 // An item the removal stopped in, inside the private folder, which cannot
 // go back because its name was taken meanwhile, stays in the private
 // folder, and the error says where.
@@ -841,6 +858,35 @@ func TestEntriesWhoseNamesClashInThePrivateFolderAreRemoved(t *testing.T) {
 				renameExcl = func(int, string, int, string) error { return errors.ErrUnsupported }
 			}
 			deep := w.item("Q.0", "Q", "Q", pinnedItem)
+			if err := os.MkdirAll(deep, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, filepath.Join(deep, "f"), "f")
+			if err := w.remove(); err != nil {
+				t.Fatalf("removal: %v", err)
+			}
+			if _, err := os.Lstat(w.item()); !os.IsNotExist(err) {
+				t.Errorf("item: %v, want it removed", err)
+			}
+			w.noGrave(t)
+		})
+	}
+}
+
+// A folder and its child that share a name as long as a filesystem allows
+// are removed: the child's clash with its folder at the private folder's
+// top is resolved by a short name of the removal's own, never by one
+// longer than the original.
+func TestEntriesWithClashingNamesOfTheLongestLengthAreRemoved(t *testing.T) {
+	for name, unsupported := range map[string]bool{"no-replace rename": false, "plain rename": true} {
+		t.Run(name, func(t *testing.T) {
+			w := newPinnedWorld(t)
+			resetRemovalSeams(t)
+			if unsupported {
+				renameExcl = func(int, string, int, string) error { return errors.ErrUnsupported }
+			}
+			long := strings.Repeat("n", 255)
+			deep := w.item(long, long)
 			if err := os.MkdirAll(deep, 0o755); err != nil {
 				t.Fatal(err)
 			}
