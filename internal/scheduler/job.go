@@ -485,7 +485,15 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		}
 		if !fresh {
 			p.res.Imported++
-			mark = !noop
+			// Told only for an import proven whole, as a later mark is:
+			// an import whose cleanup failed never wrote whether it kept
+			// part of the download. Removal below still needs its own
+			// proof.
+			whole := proof
+			if whole == nil {
+				whole = a.proveWhole(ctx, p, lock, job, item)
+			}
+			mark = !noop && whole == nil
 		}
 		if flagged {
 			if job, err = s.setJobMessage(ctx, job, importCleanupUnfinished, nil, now); err != nil {

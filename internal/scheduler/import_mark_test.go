@@ -436,3 +436,34 @@ func TestAnExternalTVImportWhoseSourceWasReplacedIsNotMarked(t *testing.T) {
 		})
 	}
 }
+
+// A TV import that kept an unmatched video, whose cleanup did not finish
+// (so its warning was never written, only the unfinished cleanup), is not
+// told it finished once its cleanup does: that later mark needs the whole
+// import proven too.
+func TestAPartialImportIsNotMarkedWhenItsCleanupFinishes(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	w.client.markMovesOut = true
+	c := &markerClient{goldenClient: w.client, category: "imported"}
+	w.wrap = func(*goldenClient) download.Client { return c }
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	seedFakeVideoFile(t, filepath.Join(w.dl, title, "Fallout.S03E09.1080p.WEB-DL.x264-GRP.mkv"), "no such episode", w.time().Add(-time.Minute))
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	w.mustPoll()
+	// As an import whose cleanup failed leaves it: the cleanup's message,
+	// not the warning the import never got to write.
+	w.exec(`UPDATE download_jobs SET status_messages = '[{"title":"Import cleanup unfinished","messages":["remove source: permission denied"]}]' WHERE state = 'imported'`)
+	if got := w.rows(`SELECT id FROM download_jobs WHERE state = 'imported'`); len(got) != 1 {
+		t.Fatalf("jobs %v, want the import committed", w.rows(`SELECT state FROM download_jobs`))
+	}
+	for range 2 {
+		w.mustPoll()
+	}
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v, want a partly imported download left unmarked", marked)
+	}
+}
