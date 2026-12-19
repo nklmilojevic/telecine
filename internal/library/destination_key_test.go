@@ -54,9 +54,12 @@ func TestDestinationKeysFollowTheFilesystemsNormalizationRule(t *testing.T) {
 	}
 }
 
-// An empty destination folder with an ASCII name tells nothing about
-// normalization, so its two forms are taken as one folder.
+// An empty destination folder with an ASCII name, on a filesystem that
+// states no rule of its own, tells nothing about normalization, so its two
+// forms are taken as one folder. Linux's own filesystems state their rule,
+// so the test hides it on every platform.
 func TestAnEmptyDestinationIsTakenToFoldNormalization(t *testing.T) {
+	library.HideOwnRules(t)
 	root := filepath.Join(t.TempDir(), "movies")
 	if err := os.Mkdir(root, 0o750); err != nil {
 		t.Fatal(err)

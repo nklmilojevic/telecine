@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -54,14 +55,31 @@ func (k *DestinationKeys) Key(path string) string {
 // which of them it states. Tests replace it.
 var ownRulesOf = ownRules
 
+// key folds case fully, as ext4, f2fs and APFS do: Straße and STRASSE
+// are one name. A folding filesystem may also skip default-ignorable code
+// points, as Linux casefolding does, so they are dropped too: a key that
+// joins two names only refuses a batch.
 func (r spellingRules) key(path string) string {
+	if r.foldsForm {
+		path = norm.NFD.String(path)
+	}
 	if r.foldsCase {
-		path = strings.ToLower(path)
+		path = strings.Map(dropIgnorable, cases.Fold().String(path))
 	}
 	if r.foldsForm {
 		path = norm.NFC.String(path)
 	}
 	return path
+}
+
+// dropIgnorable drops a default-ignorable code point, as Unicode's derived
+// property names them: format characters, variation selectors and the
+// other code points it lists.
+func dropIgnorable(r rune) rune {
+	if unicode.In(r, unicode.Cf, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point) {
+		return -1
+	}
+	return r
 }
 
 func nearestFolder(dir string) string {

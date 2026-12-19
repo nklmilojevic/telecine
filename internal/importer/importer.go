@@ -545,6 +545,12 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 		if err != nil {
 			return block("Prepare replaced file cleanup blocked", fmt.Errorf("refusing to remove old file outside movie folder: %w", err))
 		}
+		// A series root registered inside the movie's folder is not the
+		// movie's: a row there names a file the import may neither retire
+		// nor drop from the catalog (I6).
+		if _, _, err := EnsureContainedInMovieRoots(roots, seriesRoots, leafOld); err != nil {
+			return block("Prepare replaced file cleanup blocked", fmt.Errorf("refusing to replace movie file %d: %w", row.ID, err))
+		}
 		// A file already gone needs no retirement; its stale row is still
 		// replaced at commit.
 		if _, err := os.Lstat(leafOld); errors.Is(err, fs.ErrNotExist) {
