@@ -125,6 +125,9 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			if _, gerr := s.GrabRelease(ctx, *d.Candidate.Movie, d.Candidate.Release); gerr == nil {
 				grabbed++
 				break
+			} else if errors.Is(gerr, errGrabNotRecorded) {
+				// The client has this release: no other is tried.
+				break
 			}
 		}
 	}
