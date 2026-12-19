@@ -817,7 +817,9 @@ func provenAsItIs(ctx context.Context, seriesDir string, plan episodeImportPlan,
 		// A link of the library file is proven without reading it; a copy
 		// by the bytes it holds now.
 		same, err := sameVideo(ctx, seriesDir, path, info, "", dest, installed)
-		if err == nil && !same {
+		if err == nil && !same && strings.HasPrefix(installed.ContentHash, fileIdentityFullHashPrefix) {
+			// Read only when the library copy's bytes are known to compare
+			// with: otherwise no read could prove it, and none is made.
 			var now fileIdentity
 			if now, err = captureFileIdentityFromSnapshot(ctx, path, info); err == nil {
 				same, err = sameVideo(ctx, seriesDir, path, info, now.ContentHash, dest, installed)
