@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 // collidingDownloadIDs are two download IDs of client 1 whose preferred
@@ -145,4 +148,83 @@ func TestQueueIDsShownBeforeTheUpgradeAreNotGivenToDisplacedJobs(t *testing.T) {
 	if got["LATER"] != later.QueueID.Int64 || got["LATER"] != QueueIDFor(1, "LATER") {
 		t.Errorf("new job's queue ID %d, want its preferred %d", got["LATER"], QueueIDFor(1, "LATER"))
 	}
+}
+
+// A wire ID two jobs from before the upgrade shared stays retired after the
+// backfill: a job made later whose own wire ID it is gets another, so a
+// stale request for it reaches no job.
+func TestASharedWireIDStaysRetiredForJobsMadeLater(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	// Found by search: all three are client 1's wire ID h.
+	first, second, third := "H00916628", "H01054066", "N0580298105"
+	h := QueueIDFor(1, first)
+	if QueueIDFor(1, second) != h || QueueIDFor(1, third) != h {
+		t.Fatalf("wire IDs %d %d %d, want h for all three", h, QueueIDFor(1, second), QueueIDFor(1, third))
+	}
+	stamp := now.Format("2006-01-02T15:04:05Z")
+	for _, id := range []string{first, second} {
+		if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO download_jobs (client_id, download_id, client_download_id, generation, origin, media_type,
+			movie_id, state, added_at, created_at, updated_at) VALUES (1, ?, ?, '', 'grab', 'movie', 7, 'downloading', ?, ?, ?)`,
+			id, id, stamp, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The backfill runs on its own, before the later job.
+	if err := st.WithTx(ctx, func(q *sqlc.Queries) error { return AssignQueueIDs(ctx, q) }); err != nil {
+		t.Fatal(err)
+	}
+	later := create(t, st, grab(third))
+	if later.QueueID.Int64 == h {
+		t.Fatalf("the later job got the retired wire ID %d", h)
+	}
+	if got := queueIDHolders(t, st, h); len(got) != 0 {
+		t.Fatalf("jobs %v hold the retired wire ID %d", got, h)
+	}
+}
+
+// Upgrade from v0.4.0 with a reused download ID: the ended first job and
+// the live later one were both shown under the download's unsuffixed wire
+// ID, so it names neither after the backfill, rather than going to the
+// ended job a client's request for the live one would then miss.
+func TestAReusedDownloadIDsWireIDIsRetiredOnUpgrade(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	stamp := now.Format("2006-01-02T15:04:05Z")
+	for _, state := range []string{"failed", "downloading"} {
+		if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO download_jobs (client_id, download_id, client_download_id, generation, origin, media_type,
+			movie_id, state, added_at, created_at, updated_at) VALUES (1, 'REUSED', 'REUSED', '', 'grab', 'movie', 7, ?, ?, ?, ?)`,
+			state, stamp, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.WithTx(ctx, func(q *sqlc.Queries) error { return AssignQueueIDs(ctx, q) }); err != nil {
+		t.Fatal(err)
+	}
+	wire := QueueIDFor(1, "REUSED")
+	if got := queueIDHolders(t, st, wire); len(got) != 0 {
+		t.Fatalf("jobs %v hold the reused download's wire ID %d, which v0.4.0 showed for the live one", got, wire)
+	}
+}
+
+// queueIDHolders are the jobs holding queue ID id.
+func queueIDHolders(t *testing.T, st *store.Store, id int64) []int64 {
+	t.Helper()
+	rows, err := st.ReaderDB().QueryContext(context.Background(), `SELECT id FROM download_jobs WHERE queue_id = ?`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []int64
+	for rows.Next() {
+		var jobID int64
+		if err := rows.Scan(&jobID); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, jobID)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

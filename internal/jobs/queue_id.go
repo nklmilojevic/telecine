@@ -41,75 +41,67 @@ func preferredQueueID(id, clientID int64, downloadID string, firstID int64) int6
 // comes to name another, and a later job whose preferred ID collides with
 // it still has an ID of its own to be removed by.
 //
-// The jobs without one are those made before queue IDs were stored, all
-// given theirs in one call before any new job is (Create does so before it
-// inserts), or a job just created. Before IDs were stored each was shown
-// under its preferred ID, and one two jobs shared named neither. So every
-// such ID is reserved first: a job whose preferred ID is its own alone
-// keeps it, and a job displaced (its ID shared with another, or already
-// given) gets the next ID that is neither given nor reserved. An ID that
-// was shared goes to none of its jobs, so a request naming it still
-// reaches no job, and an ID shown for another job is never given to a
-// displaced one.
+// Before queue IDs were stored (v0.4.0), every job was shown under its
+// wire ID, QueueIDFor of its client and download ID, with no job suffix,
+// whatever generation of a reused download ID it was. So no job is ever
+// given another job's wire ID: a job keeps its own wire ID when no other
+// job ever made has it and no job holds it, and otherwise gets its
+// preferred ID or the next one after it that no job holds and that is no
+// job's wire ID. A wire ID two jobs share (a reused download ID, or two
+// whose hashes collide) is retired: it goes to neither, nor to any job made
+// later, so a request a client cached for it reaches no job. Jobs are never
+// deleted and their download IDs never change, so what is retired stays
+// retired. Jobs made before IDs were stored are all given theirs in one
+// call before any new job is (Create does so before it inserts).
 func AssignQueueIDs(ctx context.Context, q *sqlc.Queries) error {
 	missing, err := q.ListDownloadJobsWithoutQueueID(ctx)
 	if err != nil {
 		return fmt.Errorf("list download jobs without a queue ID: %w", err)
 	}
-	preferred := make([]int64, len(missing))
-	shownFor := make(map[int64]int, len(missing))
-	for i, j := range missing {
-		preferred[i] = preferredQueueID(j.ID, j.ClientID, j.DownloadID, j.FirstID)
-		shownFor[preferred[i]]++
+	if len(missing) == 0 {
+		return nil
 	}
-	taken := func(id int64) (bool, error) {
+	keys, err := q.ListDownloadJobWireKeys(ctx)
+	if err != nil {
+		return fmt.Errorf("list download job wire IDs: %w", err)
+	}
+	wireOf := make(map[int64]int64, len(keys))
+	wired := make(map[int64]int, len(keys))
+	for _, k := range keys {
+		wireOf[k.ID] = QueueIDFor(k.ClientID, k.DownloadID)
+		wired[wireOf[k.ID]]++
+	}
+	// free reports whether id may be given to the job jobID: no job holds
+	// it, and it is the wire ID of no other job.
+	free := func(id, jobID int64) (bool, error) {
+		if others := wired[id]; others > 1 || others == 1 && wireOf[jobID] != id {
+			return false, nil
+		}
 		taken, err := q.DownloadJobQueueIDTaken(ctx, sql.NullInt64{Int64: id, Valid: true})
 		if err != nil {
 			return false, fmt.Errorf("look up queue ID %d: %w", id, err)
 		}
-		return taken, nil
+		return !taken, nil
 	}
-	set := func(jobID, id int64) error {
-		if err := q.SetDownloadJobQueueID(ctx, sqlc.SetDownloadJobQueueIDParams{QueueID: sql.NullInt64{Int64: id, Valid: true}, ID: jobID}); err != nil {
-			return fmt.Errorf("set the queue ID of download job %d: %w", jobID, err)
-		}
-		return nil
-	}
-	var displaced []int
-	for i, j := range missing {
-		if shownFor[preferred[i]] != 1 {
-			displaced = append(displaced, i)
-			continue
-		}
-		used, err := taken(preferred[i])
+	for _, j := range missing {
+		id := wireOf[j.ID]
+		ok, err := free(id, j.ID)
 		if err != nil {
 			return err
 		}
-		if used {
-			displaced = append(displaced, i)
-			continue
-		}
-		if err := set(j.ID, preferred[i]); err != nil {
-			return err
-		}
-	}
-	for _, i := range displaced {
-		id := preferred[i]
-		for range maxQueueID {
-			id = id%maxQueueID + 1
-			if shownFor[id] > 0 {
-				continue
-			}
-			used, err := taken(id)
-			if err != nil {
-				return err
-			}
-			if !used {
-				break
+		if !ok {
+			id = preferredQueueID(j.ID, j.ClientID, j.DownloadID, j.FirstID)
+			for range maxQueueID {
+				if ok, err = free(id, j.ID); err != nil {
+					return err
+				} else if ok {
+					break
+				}
+				id = id%maxQueueID + 1
 			}
 		}
-		if err := set(missing[i].ID, id); err != nil {
-			return err
+		if err := q.SetDownloadJobQueueID(ctx, sqlc.SetDownloadJobQueueIDParams{QueueID: sql.NullInt64{Int64: id, Valid: true}, ID: j.ID}); err != nil {
+			return fmt.Errorf("set the queue ID of download job %d: %w", j.ID, err)
 		}
 	}
 	return nil

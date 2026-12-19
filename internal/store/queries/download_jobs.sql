@@ -55,6 +55,11 @@ FROM download_jobs j
 WHERE j.queue_id IS NULL
 ORDER BY j.id;
 
+-- name: ListDownloadJobWireKeys :many
+-- Every job ever made, with the client and download ID its queue entry was
+-- named by before queue IDs were stored.
+SELECT id, client_id, download_id FROM download_jobs ORDER BY id;
+
 -- name: DownloadJobQueueIDTaken :one
 SELECT EXISTS (SELECT 1 FROM download_jobs WHERE queue_id = sqlc.arg(queue_id)) AS taken;
 

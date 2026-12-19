@@ -445,6 +445,41 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 	return i, err
 }
 
+const listDownloadJobWireKeys = `-- name: ListDownloadJobWireKeys :many
+SELECT id, client_id, download_id FROM download_jobs ORDER BY id
+`
+
+type ListDownloadJobWireKeysRow struct {
+	ID         int64  `json:"id"`
+	ClientID   int64  `json:"client_id"`
+	DownloadID string `json:"download_id"`
+}
+
+// Every job ever made, with the client and download ID its queue entry was
+// named by before queue IDs were stored.
+func (q *Queries) ListDownloadJobWireKeys(ctx context.Context) ([]ListDownloadJobWireKeysRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadJobWireKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDownloadJobWireKeysRow{}
+	for rows.Next() {
+		var i ListDownloadJobWireKeysRow
+		if err := rows.Scan(&i.ID, &i.ClientID, &i.DownloadID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDownloadJobsWithoutQueueID = `-- name: ListDownloadJobsWithoutQueueID :many
 SELECT j.id, j.client_id, j.download_id, CAST((SELECT MIN(f.id) FROM download_jobs f
     WHERE f.client_id = j.client_id AND f.download_id = j.download_id) AS INTEGER) AS first_id
