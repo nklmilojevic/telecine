@@ -439,22 +439,20 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	}
 	cleanup := flagged || open > 0
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
-	if !cleanup && !remove {
-		if !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported && !hasMessage(job, importKeptPart) &&
-			job.Generation != "" && download.Generation(p.cfg.Kind, item) == job.Generation &&
-			job.ImportedAt.Valid && now.Sub(jobTime(job.ImportedAt.String)) < remarkWindow &&
-			!strings.EqualFold(strings.TrimSpace(item.Category), postImport) {
-			// Still listed by this poll as this job's own item, of its
-			// generation, so not marked: a candidate to tell again. The
-			// poll's listing is a snapshot, so the client is rechecked
-			// before it is told, as for a fresh import. Only for
-			// remarkWindow after the import, so a mark that keeps failing
-			// is not sent forever, and imports older than a post-import
-			// category set since are left alone. An import that kept part
-			// of the download is not whole, and is never told, as on its
-			// own poll.
-			mark = true
-		}
+	// Still listed by this poll as this job's own item, of its generation,
+	// so not marked: a candidate to tell again. The poll's listing is a
+	// snapshot, so the client is rechecked before it is told, as for a
+	// fresh import. Only for remarkWindow after the import, so a mark that
+	// keeps failing is not sent forever, and imports older than a
+	// post-import category set since are left alone. An import that kept
+	// part of the download is not whole, and is never told, as on its own
+	// poll: it says so, or, its warning never written, its whole import
+	// cannot be proven below.
+	remark := !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported && !hasMessage(job, importKeptPart) &&
+		job.Generation != "" && download.Generation(p.cfg.Kind, item) == job.Generation &&
+		job.ImportedAt.Valid && now.Sub(jobTime(job.ImportedAt.String)) < remarkWindow &&
+		!strings.EqualFold(strings.TrimSpace(item.Category), postImport)
+	if !cleanup && !remove && !remark {
 		return s.noRemoval(ctx, p.cfg, job, now)
 	}
 	if !a.loaded(job) {
@@ -469,6 +467,15 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	unfinished, proof, err := a.settle(ctx, p, lock, job, item)
 	if err != nil {
 		return err
+	}
+	if !cleanup && !remove {
+		// A later mark is told only for an import proven whole, as a
+		// removal would prove it.
+		if unfinished == nil && proof == nil {
+			proof = a.proveRemoval(ctx, p, lock, job, item)
+		}
+		mark = unfinished == nil && proof == nil
+		return s.noRemoval(ctx, p.cfg, job, now)
 	}
 	if cleanup {
 		if unfinished != nil {

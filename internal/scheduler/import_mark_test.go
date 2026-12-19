@@ -249,3 +249,42 @@ func TestAWholeImportAfterABlockIsToldWhenItsMessagesWereNotWritten(t *testing.T
 		t.Fatalf("marked %v, want the whole import told once", marked)
 	}
 }
+
+// A TV import that kept an unmatched video, committed and cleaned up, whose
+// warning was never written (the process stopped first), is not told it
+// finished on a later poll: a later mark needs the whole import proven, as
+// a removal does, not only the warning's absence.
+func TestAPartialImportWhoseWarningWasNotWrittenIsNeverMarked(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	w.client.markMovesOut = true
+	c := &markerClient{goldenClient: w.client, category: "imported"}
+	w.wrap = func(*goldenClient) download.Client { return c }
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	seedFakeVideoFile(t, filepath.Join(w.dl, title, "Fallout.S03E09.1080p.WEB-DL.x264-GRP.mkv"), "no such episode", w.time().Add(-time.Minute))
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	// The first commit after the job is imported and its cleanup done
+	// fails: the import's warning.
+	ctx, cancel := context.WithCancel(w.ctx)
+	defer cancel()
+	w.st.SetCommitHook(func() {
+		if len(w.rows(`SELECT id FROM download_jobs WHERE state = 'imported'`)) == 1 &&
+			len(w.rows(`SELECT id FROM file_ops WHERE status IN ('intent', 'applied')`)) == 0 {
+			cancel()
+		}
+	})
+	_, _ = w.svc.RefreshMonitoredDownloads(ctx)
+	w.st.SetCommitHook(nil)
+	if ctx.Err() == nil || len(w.rows(`SELECT id FROM download_jobs WHERE state = 'imported' AND status_messages NOT LIKE '%Import blocked%'`)) != 1 {
+		t.Fatalf("jobs %v, want the import committed without its warning", w.rows(`SELECT state, status_messages FROM download_jobs`))
+	}
+	for range 2 {
+		w.mustPoll()
+	}
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v, want a partly imported download left unmarked", marked)
+	}
+}
