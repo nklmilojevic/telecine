@@ -57,7 +57,7 @@ var ownRulesOf = ownRules
 
 // key folds case fully, as ext4, f2fs and APFS do: Straße and STRASSE
 // are one name. A folding filesystem may also skip default-ignorable code
-// points, as older Linux kernels do, so they are dropped too: a key that
+// points, as Linux casefolding does, so they are dropped too: a key that
 // joins two names only refuses a batch.
 func (r spellingRules) key(path string) string {
 	if r.foldsForm {
