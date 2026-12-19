@@ -712,14 +712,15 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 			return err
 		}
 	}
-	if r.ForMark && len(plan.Inventory) == 0 {
-		// An external download's plan records no inventory: what was added
-		// or changed since cannot be told, which a mark does not need.
-		return nil
-	}
 	standing, err := e.standingImports(ctx, q)
 	if err != nil {
 		return err
+	}
+	if r.ForMark && len(plan.Inventory) == 0 {
+		// An external download's plan records no inventory, so the
+		// download is checked as it is now: every video in it is one this
+		// job imported, still the library copy its import proved.
+		return provenAsItIs(ctx, r.SeriesDir, plan, current, proven, standing, survives)
 	}
 	for path, info := range current {
 		// Recorded videos may be gone after a move; any other video, or
@@ -758,6 +759,51 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 			return err
 		}
 		if same, err = sameVideo(ctx, r.SeriesDir, path, info, recorded.ContentHash, dest, installed); err != nil {
+			return fmt.Errorf("verify download video %q: %w", path, err)
+		}
+		if !same {
+			return fmt.Errorf("%w: %q is not the file the library holds at %q", ErrEpisodeDownloadUnproven, path, dest)
+		}
+	}
+	return nil
+}
+
+// provenAsItIs proves, for a mark, a download whose plan recorded no
+// inventory: each video in it now (current) is a video the job imported,
+// proven by its placement or receipt (proven), or one the library already
+// held as this episode's file (standing, for a video planned as present),
+// and is still that library copy, the same file or, for a copy, the same
+// bytes. A video the job never imported, or one put at an imported video's
+// path since, refuses the mark.
+func provenAsItIs(ctx context.Context, seriesDir string, plan episodeImportPlan, current map[string]os.FileInfo,
+	proven map[string]episodeVideoBinding, standing map[string]standingImport, survives func(path, dest string) error) error {
+	for _, path := range slices.Sorted(maps.Keys(current)) {
+		info := current[path]
+		var dest string
+		var installed fileIdentity
+		if binding, ok := proven[path]; ok {
+			dest, installed = binding.Destination, binding.Identity
+		} else if s, ok := standing[path]; ok {
+			if _, present := plan.Present[path]; !present {
+				return fmt.Errorf("%w: %q was planned and has no import in the library", ErrEpisodeDownloadUnproven, path)
+			}
+			dest = s.dest
+		} else {
+			return fmt.Errorf("%w: %q has no import of this download", ErrEpisodeDownloadUnproven, path)
+		}
+		if err := survives(path, dest); err != nil {
+			return err
+		}
+		// A link of the library file is proven without reading it; a copy
+		// by the bytes it holds now.
+		same, err := sameVideo(ctx, seriesDir, path, info, "", dest, installed)
+		if err == nil && !same {
+			var now fileIdentity
+			if now, err = captureFileIdentityFromSnapshot(ctx, path, info); err == nil {
+				same, err = sameVideo(ctx, seriesDir, path, info, now.ContentHash, dest, installed)
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("verify download video %q: %w", path, err)
 		}
 		if !same {

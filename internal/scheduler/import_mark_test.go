@@ -2,8 +2,10 @@ package scheduler_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 // markerClient is a client that says what telling it an import finished
@@ -306,26 +309,92 @@ func TestAPartialImportWhoseWarningWasNotWrittenIsNeverMarked(t *testing.T) {
 // telling the client fails, is told on a later poll: it is proven whole for
 // telling, though only a grab's targets can prove it for a removal.
 func TestAnExternalTVImportWhoseMarkFailedIsMarkedOnALaterPoll(t *testing.T) {
-	w := newGoldenWorld(t, goldenTV)
-	w.client.markMovesOut = true
-	c := &markerClient{goldenClient: w.client, category: "imported", failListing: 2}
-	w.wrap = func(*goldenClient) download.Client { return c }
-	title := goldenTV.title("1080p.WEB-DL.x264", 1)
-	w.video(title)
-	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
-	if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
-		t.Fatalf("poll = %+v, %v; want the import", res, err)
+	for name, hardlinks := range map[string]bool{"copy": false, "hardlink": true} {
+		t.Run(name, func(t *testing.T) {
+			w := newGoldenWorld(t, goldenTV)
+			mm, err := json.Marshal(map[string]any{"copyUsingHardlinks": hardlinks, "enableCompletedDownloadHandling": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.st.WriteQueries().UpsertSetting(w.ctx, sqlc.UpsertSettingParams{
+				Key: "tv_mediamanagement", ValueJson: string(mm), UpdatedAt: w.time().Format(time.RFC3339),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			w.client.markMovesOut = true
+			c := &markerClient{goldenClient: w.client, category: "imported", failListing: 2}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			title := goldenTV.title("1080p.WEB-DL.x264", 1)
+			w.video(title)
+			w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+			if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
+				t.Fatalf("poll = %+v, %v; want the import", res, err)
+			}
+			if got := w.rows(`SELECT origin FROM download_jobs`); len(got) != 1 || got[0]["origin"] != "external" {
+				t.Fatalf("jobs %v, want one external job", got)
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != 0 {
+				t.Fatalf("marked %v after a failed recheck, want nothing yet", marked)
+			}
+			for range 2 {
+				w.mustPoll()
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != 1 {
+				t.Fatalf("marked %v, want the import told once", marked)
+			}
+		})
 	}
-	if got := w.rows(`SELECT origin FROM download_jobs`); len(got) != 1 || got[0]["origin"] != "external" {
-		t.Fatalf("jobs %v, want one external job", got)
-	}
-	if marked := w.client.snapshotMarked(); len(marked) != 0 {
-		t.Fatalf("marked %v after a failed recheck, want nothing yet", marked)
-	}
-	for range 2 {
-		w.mustPoll()
-	}
-	if marked := w.client.snapshotMarked(); len(marked) != 1 {
-		t.Fatalf("marked %v, want the import told once", marked)
+}
+
+// An external TV import whose first mark failed is not told on a later
+// poll once the download holds a video it never imported: one put at the
+// imported video's path, whether the import copied the old one or linked
+// it, or one added beside it.
+func TestAnExternalTVImportWhoseSourceWasReplacedIsNotMarked(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hardlinks bool
+		added     bool
+	}{{"copy replaced", false, false}, {"hardlink replaced", true, false}, {"copy added", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newGoldenWorld(t, goldenTV)
+			mm, err := json.Marshal(map[string]any{"copyUsingHardlinks": tc.hardlinks, "enableCompletedDownloadHandling": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.st.WriteQueries().UpsertSetting(w.ctx, sqlc.UpsertSettingParams{
+				Key: "tv_mediamanagement", ValueJson: string(mm), UpdatedAt: w.time().Format(time.RFC3339),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			w.client.markMovesOut = true
+			c := &markerClient{goldenClient: w.client, category: "imported", failListing: 2}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			title := goldenTV.title("1080p.WEB-DL.x264", 1)
+			w.video(title)
+			w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+			if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
+				t.Fatalf("poll = %+v, %v; want the import", res, err)
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != 0 {
+				t.Fatalf("marked %v after a failed recheck, want nothing yet", marked)
+			}
+			src := filepath.Join(w.dl, title, title+".mkv")
+			if tc.added {
+				seedFakeVideoFile(t, filepath.Join(w.dl, title, "Fallout.S01E01.Extended.1080p.WEB-DL.x264-GRP.mkv"), "another video", w.time().Add(-time.Minute))
+			} else {
+				// Another video put at the imported one's path.
+				if err := os.Remove(src); err != nil {
+					t.Fatal(err)
+				}
+				seedFakeVideoFile(t, src, "a different video", w.time().Add(-time.Minute))
+			}
+			for range 2 {
+				w.mustPoll()
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != 0 {
+				t.Fatalf("marked %v, want a download holding a video never imported left unmarked", marked)
+			}
+		})
 	}
 }
