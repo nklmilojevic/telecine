@@ -190,3 +190,52 @@ func TestASearchTriesNoOtherReleaseAfterTheClientAcceptedOne(t *testing.T) {
 		})
 	}
 }
+
+// A release the client names like another target's live download, which
+// it lists, added nothing for this target: the search tries the next one.
+func TestASearchTriesTheNextReleaseAfterAConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		m    goldenMedia
+		rss  bool
+	}{{"movie", goldenMovie, false}, {"tv", goldenTV, false}, {"movie rss", goldenMovie, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := tc.m
+			w := newGoldenWorld(t, m)
+			c := &acceptingClient{goldenClient: w.client}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			other := "Unrelated.Home.Video.2020.1080p"
+			w.list(w.item(other, download.ItemStatusDownloading, w.at(0)))
+			w.mustPoll()
+			w.clock.Lock()
+			w.now = w.now.Add(time.Minute)
+			w.clock.Unlock()
+			first, alternative := m.title("1080p.BluRay.x264", 1), m.title("1080p.WEB-DL.x264", 1)
+			c.ids = []string{goldenHash(other)}
+			w.indexer.offer(goldenFeedItem(w, first), goldenFeedItem(w, alternative))
+			switch {
+			case tc.rss:
+				_, _ = w.svc.RssSync(w.ctx)
+			case m.name == "movie":
+				_, _ = w.svc.SearchMovies(w.ctx, []int64{w.movie.ID}, true)
+			default:
+				eps := w.rows(`SELECT id FROM episodes WHERE season_number = 1 AND episode_number = 1`)
+				id, ok := int64(0), len(eps) == 1
+				if ok {
+					id, ok = eps[0]["id"].(int64)
+				}
+				if !ok {
+					t.Fatalf("episodes %v, want S01E01", eps)
+				}
+				_, _ = w.svc.SearchEpisodes(w.ctx, []int64{id}, true)
+			}
+			added := addedTitles(w.client.snapshotAdded())
+			if len(added) != 2 || !strings.HasPrefix(added[1], alternative+" ") {
+				t.Fatalf("added %v, want the alternative submitted after the conflict", added)
+			}
+			if got := w.rows(fmt.Sprintf(`SELECT id FROM download_jobs WHERE release_title = %q`, alternative)); len(got) != 1 {
+				t.Fatalf("jobs %v, want the alternative's grab recorded", w.rows(`SELECT release_title, origin FROM download_jobs`))
+			}
+		})
+	}
+}
