@@ -1444,8 +1444,11 @@ func (j *Journal) undo(ctx context.Context, groupID string, o, stashed *op) erro
 		if renamed && !atSrc && o.publishesTemp(groupID) {
 			// An earlier rollback may have unlinked the temp, and a file
 			// made at the destination since may have its freed inode
-			// number, as on ext4: only the temp's own size and time are it.
-			renamed = o.srcID.statMatches(fsys, dstInfo)
+			// number, as on ext4, and even its size and time: only the
+			// temp's recorded bytes are it.
+			if renamed, err = o.srcID.matches(ctx, fsys, o.dst, dstInfo); err != nil {
+				return err
+			}
 		}
 		if !atDst || !renamed {
 			if atSrc {
@@ -1664,7 +1667,7 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 		}
 		err := j.undo(ctx, groupID, o, stashed)
 		if err == nil && o.publishesTemp(groupID) {
-			err = j.removeUnpublishedTemp(o)
+			err = j.removeUnpublishedTemp(ctx, o)
 		}
 		if _, err := report.settle(ctx, groupID, o, o.dst, err); err != nil {
 			return err
@@ -1699,7 +1702,7 @@ func (o *op) publishesTemp(group string) bool {
 // to publish, which publishesTemp proves the group created: once the
 // rename is undone nothing names it, and the next Recover would only sweep
 // it. Only the recorded file is removed; anything else at its name is left.
-func (j *Journal) removeUnpublishedTemp(o *op) error {
+func (j *Journal) removeUnpublishedTemp(ctx context.Context, o *op) error {
 	fsys := j.fs
 	info, ok, err := exists(fsys, o.src)
 	if err != nil {
@@ -1709,8 +1712,8 @@ func (j *Journal) removeUnpublishedTemp(o *op) error {
 		// A retry after an unlink whose sync failed: make it durable.
 		return syncNearest(fsys, filepath.Dir(o.src))
 	}
-	if !o.srcID.statMatches(fsys, info) {
-		return nil
+	if ours, err := o.srcID.matches(ctx, fsys, o.src, info); err != nil || !ours {
+		return err
 	}
 	if err := fsys.Remove(o.src); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err

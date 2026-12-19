@@ -1119,11 +1119,22 @@ func (r *reusedInodeFS) SysID(info fs.FileInfo) string {
 // the user's file is not the temp: it is neither renamed to the temp's
 // name nor replaced, and the old subtitle is reported kept.
 func TestAKeptSubtitleIsReportedWhenTheUsersFileReusedTheTempsInode(t *testing.T) {
+	keptSubtitleWithReusedInode(t, false)
+}
+
+// The user's file may even match the temp's size and modification time:
+// only its bytes tell it from the temp, and they keep it in place.
+func TestAKeptSubtitleIsReportedWhenTheUsersFileMatchesTheTempsInodeSizeAndTime(t *testing.T) {
+	keptSubtitleWithReusedInode(t, true)
+}
+
+func keptSubtitleWithReusedInode(t *testing.T, sameStat bool) {
+	t.Helper()
 	var publishFails, restoreFails atomic.Bool
 	publishFails.Store(true)
 	restoreFails.Store(true)
 	var tempMu sync.Mutex
-	var tempID string
+	var tempInfo fs.FileInfo
 	fsys := &reusedInodeFS{FS: hookfs.New(func(op, from, to string) error {
 		if op != "rename" && op != "link" {
 			return nil
@@ -1131,7 +1142,7 @@ func TestAKeptSubtitleIsReportedWhenTheUsersFileReusedTheTempsInode(t *testing.T
 		if strings.HasSuffix(from, fsjournal.TempFileSuffix) && publishFails.Load() {
 			if info, err := os.Lstat(from); err == nil {
 				tempMu.Lock()
-				tempID = fsjournal.OS{}.SysID(info)
+				tempInfo = info
 				tempMu.Unlock()
 			}
 			return errors.New("injected publish failure")
@@ -1147,23 +1158,36 @@ func TestAKeptSubtitleIsReportedWhenTheUsersFileReusedTheTempsInode(t *testing.T
 	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil {
 		t.Fatal("the replacement succeeded")
 	}
-	e.write(sub, "user subtitle")
+	tempMu.Lock()
+	temp := tempInfo
+	tempMu.Unlock()
+	if temp == nil {
+		t.Fatal("the publish of the temp was never attempted")
+	}
+	user := "user subtitle"
+	if sameStat {
+		user = strings.Repeat("u", int(temp.Size()))
+	}
+	e.write(sub, user)
+	if sameStat {
+		if err := os.Chtimes(sub, temp.ModTime(), temp.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	info, err := os.Lstat(sub)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tempMu.Lock()
-	if tempID == "" {
-		t.Fatal("the publish of the temp was never attempted")
+	if sameStat && (info.Size() != temp.Size() || !info.ModTime().Equal(temp.ModTime())) {
+		t.Fatalf("the user's file is %d bytes at %v; want the temp's %d at %v", info.Size(), info.ModTime(), temp.Size(), temp.ModTime())
 	}
-	fsys.reuse(fsjournal.OS{}.SysID(info), tempID)
-	tempMu.Unlock()
+	fsys.reuse(fsjournal.OS{}.SysID(info), fsjournal.OS{}.SysID(temp))
 	publishFails.Store(false)
 
 	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil || !strings.Contains(err.Error(), "kept at") {
 		t.Fatalf("download settling the kept subtitle = %v; want it refused naming the kept file", err)
 	}
-	if b, err := os.ReadFile(sub); err != nil || string(b) != "user subtitle" {
+	if b, err := os.ReadFile(sub); err != nil || string(b) != user {
 		t.Fatalf("subtitle = %q, %v; want the user's file", b, err)
 	}
 	entries, err := os.ReadDir(e.movieDir)

@@ -1041,7 +1041,9 @@ func (g *Group) validate(ctx context.Context) error {
 				o.srcID, err = stat(o.src, false)
 			}
 		case KindRename:
-			if digests[o.dst] {
+			// A published temp is told from a later file that reused its
+			// inode number, size and time only by its bytes.
+			if digests[o.dst] || o.publishesTemp(g.id) {
 				o.srcID, err = full(o.src)
 			} else {
 				o.srcID, err = stat(o.src, false)
