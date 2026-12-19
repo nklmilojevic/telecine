@@ -138,8 +138,9 @@ func (c *acceptingClient) GetItems(ctx context.Context) ([]download.DownloadItem
 
 // A search whose first release the client accepts, under the ID of a job
 // bound to an item, while the listing that tells which item it is fails,
-// tries no other release for the same target: the client has the first,
-// and a second would be a second download of it.
+// tries no other release for the same target, nor searches it again for a
+// batch naming it twice: the client has the first, and a second would be a
+// second download of it. A movie search reports the grab not recorded.
 func TestASearchTriesNoOtherReleaseAfterTheClientAcceptedOne(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -171,7 +172,12 @@ func TestASearchTriesNoOtherReleaseAfterTheClientAcceptedOne(t *testing.T) {
 				res, _ := w.svc.RssSync(w.ctx)
 				grabbed = res.Grabbed
 			case m.name == "movie":
-				grabbed, _ = w.svc.SearchMovies(w.ctx, []int64{w.movie.ID}, true)
+				// Named twice in the batch: searched once.
+				var err error
+				grabbed, err = w.svc.SearchMovies(w.ctx, []int64{w.movie.ID, w.movie.ID}, true)
+				if err == nil || !strings.Contains(err.Error(), "client unreachable") {
+					t.Errorf("search = %d, %v; want the grab that was not recorded reported", grabbed, err)
+				}
 			default:
 				eps := w.rows(`SELECT id FROM episodes WHERE season_number = 1 AND episode_number = 1`)
 				id, ok := int64(0), len(eps) == 1

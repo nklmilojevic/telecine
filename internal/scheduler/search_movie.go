@@ -51,12 +51,21 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 
 	grabbed := 0
 	freeSpace := make(map[string]cachedFreeSpaceResult)
-	var spaceErrs []error
+	// errs are the batch's: a movie's room, or a grab the client accepted
+	// that could not be recorded. Each movie is searched once however often
+	// the batch names it, so one whose accepted grab was not recorded is
+	// not searched again before a poll tracks it.
+	var errs []error
+	searched := make(map[int64]bool, len(movieIDs))
 	for _, movieID := range movieIDs {
+		if searched[movieID] {
+			continue
+		}
+		searched[movieID] = true
 		movie, ok := state.movieByID[movieID]
 		if !ok {
 			// The batch stops here; what it found before goes with it.
-			return grabbed, errors.Join(append(spaceErrs, fmt.Errorf("movie %d not found", movieID))...)
+			return grabbed, errors.Join(append(errs, fmt.Errorf("movie %d not found", movieID))...)
 		}
 
 		var matchingIdx []domain.IndexerConfig
@@ -107,12 +116,12 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 		}
 		queue, qerr := s.movieQueue(ctx)
 		if qerr != nil {
-			return grabbed, errors.Join(append(spaceErrs, qerr)...)
+			return grabbed, errors.Join(append(errs, qerr)...)
 		}
 		evalCtx.Queue = queuedMovieReleases(queue, state.movieByID)
 		if ferr := s.setMovieFreeSpace(ctx, &evalCtx, movie, state.settings.naming, freeSpace); ferr != nil {
 			// The space of one movie's folder is not another's.
-			spaceErrs = append(spaceErrs, ferr)
+			errs = append(errs, ferr)
 			continue
 		}
 
@@ -126,13 +135,15 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 				grabbed++
 				break
 			} else if errors.Is(gerr, errGrabNotRecorded) {
-				// The client has this release: no other is tried.
+				// The client has this release: no other is tried, and the
+				// batch says it was not recorded.
+				errs = append(errs, fmt.Errorf("movie %d: %w", movie.ID, gerr))
 				break
 			}
 		}
 	}
 
-	return grabbed, errors.Join(spaceErrs...)
+	return grabbed, errors.Join(errs...)
 }
 
 func matchReleaseToLibraryMovie(parsed domain.ParsedMovieInfo, release domain.ReleaseInfo, ctx decision.EvalContext) (*domain.Movie, error) {
