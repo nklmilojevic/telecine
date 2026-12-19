@@ -1,15 +1,27 @@
 package download
 
 import (
+	"errors"
 	"fmt"
 
 	"golang.org/x/sys/unix"
 )
 
 // renameNoReplace moves from to to, failing with EEXIST rather than
-// replacing an entry already at to.
+// replacing an entry already at to, and with errors.ErrUnsupported on a
+// volume without such a rename.
 func renameNoReplace(fromfd int, from string, tofd int, to string) error {
-	return unix.RenameatxNp(fromfd, from, tofd, to, unix.RENAME_EXCL)
+	return noReplaceResult(unix.RenameatxNp(fromfd, from, tofd, to, unix.RENAME_EXCL))
+}
+
+// noReplaceResult is err, the result of a no-replace rename, as
+// errors.ErrUnsupported where the volume or system has none (as
+// fsjournal's renameatNoReplace reads it).
+func noReplaceResult(err error) error {
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
+		return errors.ErrUnsupported
+	}
+	return err
 }
 
 // systemMountBoundary reports whether the folder name of the folder dirfd
