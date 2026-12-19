@@ -856,6 +856,35 @@ func TestEntriesWhoseNamesClashInThePrivateFolderAreRemoved(t *testing.T) {
 	}
 }
 
+// A folder and its child that share a name as long as a filesystem allows
+// are removed: the child's clash with its folder at the private folder's
+// top is resolved by a short name of the removal's own, never by one
+// longer than the original.
+func TestEntriesWithClashingNamesOfTheLongestLengthAreRemoved(t *testing.T) {
+	for name, unsupported := range map[string]bool{"no-replace rename": false, "plain rename": true} {
+		t.Run(name, func(t *testing.T) {
+			w := newPinnedWorld(t)
+			resetRemovalSeams(t)
+			if unsupported {
+				renameExcl = func(int, string, int, string) error { return errors.ErrUnsupported }
+			}
+			long := strings.Repeat("n", 255)
+			deep := w.item(long, long)
+			if err := os.MkdirAll(deep, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, filepath.Join(deep, "f"), "f")
+			if err := w.remove(); err != nil {
+				t.Fatalf("removal: %v", err)
+			}
+			if _, err := os.Lstat(w.item()); !os.IsNotExist(err) {
+				t.Errorf("item: %v, want it removed", err)
+			}
+			w.noGrave(t)
+		})
+	}
+}
+
 // openDescriptors counts the process's open file descriptors.
 func openDescriptors(t *testing.T) int {
 	t.Helper()

@@ -217,7 +217,7 @@ func (e errChanged) Unwrap() error {
 // folder (named .telecine-removing-*, which the listing skips and telecine
 // doctor reports), side by side at its top: the item, each folder being
 // emptied on the way down, and the entry being checked, under their own
-// names or numbered ones where those clashed.
+// names or, where those clashed, numbered ones (.telecine-entry-N).
 func removePinned(it removedItem) error {
 	fd, err := unix.Open(it.watch, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if nerr := outOfDescriptors(err, fmt.Sprintf("opening %q", it.watch)); nerr != nil {
@@ -536,9 +536,11 @@ func sameEntry(fp fingerprint, st *unix.Stat_t) bool {
 }
 
 // stageAside moves the entry name of dir to the top of the private folder
-// under a name free there, its own or a numbered one, and returns that
-// name. Only the service writes the private folder, so on a filesystem
-// without a no-replace rename a name found free stays free.
+// under a name free there, its own or a short numbered one of the
+// removal's (.telecine-entry-N, never longer than a name allowed beside
+// it), and returns that name. Only the service writes the private folder,
+// so on a filesystem without a no-replace rename a name found free stays
+// free.
 func (r *treeRemover) stageAside(dir *os.File, name string) (string, error) {
 	staged := name
 	for tries := 0; ; tries++ {
@@ -554,7 +556,7 @@ func (r *treeRemover) stageAside(dir *os.File, name string) (string, error) {
 		if !errors.Is(err, unix.EEXIST) || tries >= 1000 {
 			return staged, err
 		}
-		staged = fmt.Sprintf("%s.%d", name, r.staged)
+		staged = fmt.Sprintf(".telecine-entry-%d", r.staged)
 		r.staged++
 	}
 }
