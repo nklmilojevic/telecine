@@ -720,7 +720,17 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		// An external download's plan records no inventory, so the
 		// download is checked as it is now: every video in it is one this
 		// job imported, still the library copy its import proved.
-		return provenAsItIs(ctx, r.SeriesDir, plan, current, proven, standing, survives)
+		row, err := q.GetSeries(ctx, r.SeriesID)
+		if err != nil {
+			return fmt.Errorf("get series %d: %w", r.SeriesID, err)
+		}
+		runtime := seriesFromSQLC(row).Runtime
+		sample := func(path string) (bool, error) {
+			// The rule the import's scan skipped samples by.
+			isSample, _, err := classifySample(ctx, imp.prober, path, runtime, imp.cfg.SampleMinDuration)
+			return isSample, err
+		}
+		return provenAsItIs(ctx, r.SeriesDir, plan, current, proven, standing, survives, sample)
 	}
 	for path, info := range current {
 		// Recorded videos may be gone after a move; any other video, or
@@ -773,10 +783,13 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 // proven by its placement or receipt (proven), or one the library already
 // held as this episode's file (standing, for a video planned as present),
 // and is still that library copy, the same file or, for a copy, the same
-// bytes. A video the job never imported, or one put at an imported video's
-// path since, refuses the mark.
+// bytes. A video nothing imported is passed over only when sample, the
+// rule the import's scan skipped samples by, says it is one. Any other
+// video the job never imported, or one put at an imported video's path
+// since, refuses the mark.
 func provenAsItIs(ctx context.Context, seriesDir string, plan episodeImportPlan, current map[string]os.FileInfo,
-	proven map[string]episodeVideoBinding, standing map[string]standingImport, survives func(path, dest string) error) error {
+	proven map[string]episodeVideoBinding, standing map[string]standingImport, survives func(path, dest string) error,
+	sample func(path string) (bool, error)) error {
 	for _, path := range slices.Sorted(maps.Keys(current)) {
 		info := current[path]
 		var dest string
@@ -789,6 +802,13 @@ func provenAsItIs(ctx context.Context, seriesDir string, plan episodeImportPlan,
 			}
 			dest = s.dest
 		} else {
+			skipped, err := sample(path)
+			if err != nil {
+				return fmt.Errorf("verify download video %q: %w", path, err)
+			}
+			if skipped {
+				continue
+			}
 			return fmt.Errorf("%w: %q has no import of this download", ErrEpisodeDownloadUnproven, path)
 		}
 		if err := survives(path, dest); err != nil {

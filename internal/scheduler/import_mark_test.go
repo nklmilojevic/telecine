@@ -346,6 +346,44 @@ func TestAnExternalTVImportWhoseMarkFailedIsMarkedOnALaterPoll(t *testing.T) {
 	}
 }
 
+// An external TV release holding a sample, which the import skipped, is
+// told on a later poll after its first mark failed: the sample is classified
+// by the same rule that skipped it, so it does not read as a video never
+// imported. A real video added beside them still keeps the mark back.
+func TestAnExternalTVImportWithASampleIsMarkedOnALaterPoll(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		added bool
+		want  int
+	}{{"sample only", false, 1}, {"sample and an added video", true, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newGoldenWorld(t, goldenTV)
+			w.client.markMovesOut = true
+			c := &markerClient{goldenClient: w.client, category: "imported", failListing: 2}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			title := goldenTV.title("1080p.WEB-DL.x264", 1)
+			w.video(title)
+			seedFakeVideoFile(t, filepath.Join(w.dl, title, "Sample", "fallout.s01e01.sample.mkv"), "sample", w.time().Add(-time.Minute))
+			w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+			if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
+				t.Fatalf("poll = %+v, %v; want the import", res, err)
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != 0 {
+				t.Fatalf("marked %v after a failed recheck, want nothing yet", marked)
+			}
+			if tc.added {
+				seedFakeVideoFile(t, filepath.Join(w.dl, title, "Fallout.S01E01.Extended.1080p.WEB-DL.x264-GRP.mkv"), "another video", w.time().Add(-time.Minute))
+			}
+			for range 2 {
+				w.mustPoll()
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != tc.want {
+				t.Fatalf("marked %v, want %d marks", marked, tc.want)
+			}
+		})
+	}
+}
+
 // An external TV import whose first mark failed is not told on a later
 // poll once the download holds a video it never imported: one put at the
 // imported video's path, whether the import copied the old one or linked
