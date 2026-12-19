@@ -56,53 +56,58 @@ func preferredQueueID(id, clientID int64, downloadID string, firstID int64) int6
 // A job that does not get its wire ID gets its preferred ID, or the next
 // one after it that no job holds and that is no job's wire ID. Jobs are
 // never deleted and their download IDs never change, so what is retired
-// stays retired. Jobs made before IDs were stored are all given theirs in
-// one call before any new job is (Create does so before it inserts).
+// stays retired. Each job's wire ID is stored once (migration 026), so a
+// candidate is looked up by index, not by hashing every job ever made. Jobs
+// made before IDs were stored are all given theirs in one call before any
+// new job is (Create does so before it inserts).
 func AssignQueueIDs(ctx context.Context, q *sqlc.Queries) error {
+	// Each job's wire ID is computed once and stored (it depends only on
+	// the job's client and download ID), so a candidate is looked up by it.
+	unwired, err := q.ListDownloadJobsWithoutWireID(ctx)
+	if err != nil {
+		return fmt.Errorf("list download jobs without a wire ID: %w", err)
+	}
+	for _, j := range unwired {
+		if err := q.SetDownloadJobWireID(ctx, sqlc.SetDownloadJobWireIDParams{
+			WireID: sql.NullInt64{Int64: QueueIDFor(j.ClientID, j.DownloadID), Valid: true}, ID: j.ID,
+		}); err != nil {
+			return fmt.Errorf("set the wire ID of download job %d: %w", j.ID, err)
+		}
+	}
 	missing, err := q.ListDownloadJobsWithoutQueueID(ctx)
 	if err != nil {
 		return fmt.Errorf("list download jobs without a queue ID: %w", err)
 	}
-	if len(missing) == 0 {
-		return nil
-	}
-	keys, err := q.ListDownloadJobWireKeys(ctx)
-	if err != nil {
-		return fmt.Errorf("list download job wire IDs: %w", err)
-	}
-	type wire struct {
-		clientID   int64
-		downloadID string
-		shared     bool  // by jobs of two downloads: retired
-		owner      int64 // the oldest live job of the one download, or 0
-	}
-	wires := make(map[int64]*wire, len(keys))
-	wireOf := make(map[int64]int64, len(keys))
-	for _, k := range keys {
-		id := QueueIDFor(k.ClientID, k.DownloadID)
-		wireOf[k.ID] = id
-		w, ok := wires[id]
-		if !ok {
-			w = &wire{clientID: k.ClientID, downloadID: k.DownloadID}
-			wires[id] = w
+	// free reports whether id may be given to the job jobID, whose wire ID
+	// is wire: no job holds it, and it is no job's wire ID but wire, of the
+	// one download jobID is of, with jobID its oldest live job (or none of
+	// them live).
+	free := func(id, jobID, wire int64) (bool, error) {
+		sharing, err := q.ListDownloadJobsByWireID(ctx, sql.NullInt64{Int64: id, Valid: true})
+		if err != nil {
+			return false, fmt.Errorf("look up the jobs of wire ID %d: %w", id, err)
 		}
-		if w.clientID != k.ClientID || w.downloadID != k.DownloadID {
-			w.shared = true
-		}
-		switch domain.DownloadJobState(k.State) {
-		case domain.DownloadJobRemoved, domain.DownloadJobIgnored, domain.DownloadJobGone:
-		default:
-			if w.owner == 0 {
-				w.owner = k.ID
+		if len(sharing) > 0 {
+			if id != wire {
+				return false, nil
 			}
-		}
-	}
-	// free reports whether id may be given to the job jobID: no job holds
-	// it, and it is no job's wire ID but jobID's own, which the old queue
-	// resolved to jobID.
-	free := func(id, jobID int64) (bool, error) {
-		if w, ok := wires[id]; ok && (w.shared || wireOf[jobID] != id || w.owner != 0 && w.owner != jobID) {
-			return false, nil
+			var owner int64
+			for _, k := range sharing {
+				if k.ClientID != sharing[0].ClientID || k.DownloadID != sharing[0].DownloadID {
+					// Jobs of two downloads: retired.
+					return false, nil
+				}
+				switch domain.DownloadJobState(k.State) {
+				case domain.DownloadJobRemoved, domain.DownloadJobIgnored, domain.DownloadJobGone:
+				default:
+					if owner == 0 {
+						owner = k.ID
+					}
+				}
+			}
+			if owner != 0 && owner != jobID {
+				return false, nil
+			}
 		}
 		taken, err := q.DownloadJobQueueIDTaken(ctx, sql.NullInt64{Int64: id, Valid: true})
 		if err != nil {
@@ -111,15 +116,16 @@ func AssignQueueIDs(ctx context.Context, q *sqlc.Queries) error {
 		return !taken, nil
 	}
 	for _, j := range missing {
-		id := wireOf[j.ID]
-		ok, err := free(id, j.ID)
+		wire := QueueIDFor(j.ClientID, j.DownloadID)
+		id := wire
+		ok, err := free(id, j.ID, wire)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			id = preferredQueueID(j.ID, j.ClientID, j.DownloadID, j.FirstID)
 			for range maxQueueID {
-				if ok, err = free(id, j.ID); err != nil {
+				if ok, err = free(id, j.ID, wire); err != nil {
 					return err
 				} else if ok {
 					break

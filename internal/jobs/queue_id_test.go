@@ -229,3 +229,29 @@ func queueIDHolders(t *testing.T, st *store.Store, id int64) []int64 {
 	}
 	return out
 }
+
+// A job's wire ID is computed once and stored: a new job's queue ID is
+// found from the stored wire IDs of its candidates, not by hashing every
+// job ever made again. A wire ID stored for an old job is what a later
+// allocation goes by, and only the new job's is computed.
+func TestWireIDsAreComputedOncePerJob(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	old := create(t, st, grab("OLD"))
+	var wire int64
+	if err := st.ReaderDB().QueryRowContext(ctx, `SELECT wire_id FROM download_jobs WHERE id = ?`, old.ID).Scan(&wire); err != nil || wire != QueueIDFor(1, "OLD") {
+		t.Fatalf("old job's wire ID %d, %v; want %d", wire, err, QueueIDFor(1, "OLD"))
+	}
+	// Stored as if another job's wire ID were NEW's own: a later
+	// allocation reads it, rather than hashing OLD again.
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_jobs SET wire_id = ? WHERE id = ?`, QueueIDFor(1, "NEW"), old.ID); err != nil {
+		t.Fatal(err)
+	}
+	fresh := create(t, st, grab("NEW"))
+	if fresh.QueueID.Int64 == QueueIDFor(1, "NEW") {
+		t.Fatalf("new job got the wire ID %d another job's stored wire ID retires", fresh.QueueID.Int64)
+	}
+	if err := st.ReaderDB().QueryRowContext(ctx, `SELECT wire_id FROM download_jobs WHERE id = ?`, old.ID).Scan(&wire); err != nil || wire != QueueIDFor(1, "NEW") {
+		t.Fatalf("old job's stored wire ID became %d, %v; want it left as stored", wire, err)
+	}
+}
