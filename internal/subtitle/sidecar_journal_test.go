@@ -1088,3 +1088,91 @@ func TestAnEpisodeScanSeenWaitingOnTheSeriesLockIsNotFoundOnceTheSeriesIsDeleted
 		t.Fatalf("open ops = %d, %v; want the removal still pending", len(open), err)
 	}
 }
+
+// reusedInodeFS reports the inode of one file as another's, as ext4 does
+// when a file made just after another was unlinked takes its freed number.
+type reusedInodeFS struct {
+	fsjournal.FS
+	mu       sync.Mutex
+	from, to string
+}
+
+func (r *reusedInodeFS) reuse(from, to string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.from, r.to = from, to
+}
+
+func (r *reusedInodeFS) SysID(info fs.FileInfo) string {
+	id := r.FS.SysID(info)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.from != "" && id == r.from {
+		return r.to
+	}
+	return id
+}
+
+// A file the user puts at the subtitle's path after a replacement's
+// rollback removed its unpublished temp may take the temp's freed inode
+// number, as on ext4. The settle that finishes the rollback still finds
+// the user's file is not the temp: it is neither renamed to the temp's
+// name nor replaced, and the old subtitle is reported kept.
+func TestAKeptSubtitleIsReportedWhenTheUsersFileReusedTheTempsInode(t *testing.T) {
+	var publishFails, restoreFails atomic.Bool
+	publishFails.Store(true)
+	restoreFails.Store(true)
+	var tempMu sync.Mutex
+	var tempID string
+	fsys := &reusedInodeFS{FS: hookfs.New(func(op, from, to string) error {
+		if op != "rename" && op != "link" {
+			return nil
+		}
+		if strings.HasSuffix(from, fsjournal.TempFileSuffix) && publishFails.Load() {
+			if info, err := os.Lstat(from); err == nil {
+				tempMu.Lock()
+				tempID = fsjournal.OS{}.SysID(info)
+				tempMu.Unlock()
+			}
+			return errors.New("injected publish failure")
+		}
+		if strings.Contains(from, fsjournal.HoldDirPrefix) && restoreFails.Swap(false) {
+			return errors.New("injected restore failure")
+		}
+		return nil
+	})}
+	e := newSubEnv(t, WithFS(fsys))
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	e.write(sub, "old subtitle")
+	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil {
+		t.Fatal("the replacement succeeded")
+	}
+	e.write(sub, "user subtitle")
+	info, err := os.Lstat(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tempMu.Lock()
+	if tempID == "" {
+		t.Fatal("the publish of the temp was never attempted")
+	}
+	fsys.reuse(fsjournal.OS{}.SysID(info), tempID)
+	tempMu.Unlock()
+	publishFails.Store(false)
+
+	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil || !strings.Contains(err.Error(), "kept at") {
+		t.Fatalf("download settling the kept subtitle = %v; want it refused naming the kept file", err)
+	}
+	if b, err := os.ReadFile(sub); err != nil || string(b) != "user subtitle" {
+		t.Fatalf("subtitle = %q, %v; want the user's file", b, err)
+	}
+	entries, err := os.ReadDir(e.movieDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), fsjournal.TempFileSuffix) {
+			t.Fatalf("temp file %q left; the user's file may have been renamed to it", entry.Name())
+		}
+	}
+}

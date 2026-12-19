@@ -1440,7 +1440,14 @@ func (j *Journal) undo(ctx context.Context, groupID string, o, stashed *op) erro
 			}
 			return syncDirs(fsys, filepath.Dir(o.src))
 		}
-		if !atDst || !o.srcID.sameInode(fsys, dstInfo) {
+		renamed := o.srcID.sameInode(fsys, dstInfo)
+		if renamed && !atSrc && o.publishesTemp(groupID) {
+			// An earlier rollback may have unlinked the temp, and a file
+			// made at the destination since may have its freed inode
+			// number, as on ext4: only the temp's own size and time are it.
+			renamed = o.srcID.statMatches(fsys, dstInfo)
+		}
+		if !atDst || !renamed {
 			if atSrc {
 				// A retry after a restore whose syncs failed: make both the
 				// restored name and the destination unlink durable.
