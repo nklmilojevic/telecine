@@ -99,6 +99,10 @@ type VideoCandidate struct {
 type SkippedImportFile struct {
 	Path   string
 	Reason string
+	// identity is, for a sample, the file the scan classified: its stat
+	// identity before it was probed, still the file at Path after. Zero
+	// when that could not be verified.
+	identity fileIdentity
 }
 
 // DownloadScanResult captures accepted video candidates, non-video files, and skipped samples.
@@ -320,6 +324,9 @@ func scanDownloadMedia(
 		if err := ctx.Err(); err != nil {
 			return DownloadScanResult{}, err
 		}
+		// The file as it is before it is probed: a sample is recorded by
+		// this identity, and only if the probed file is still it.
+		before, beforeErr := os.Lstat(cand.path)
 		var mi *domain.MediaInfo
 		var isSample bool
 		if prober != nil {
@@ -334,8 +341,9 @@ func scanDownloadMedia(
 		}
 		if isSample {
 			skippedSamples = append(skippedSamples, SkippedImportFile{
-				Path:   cand.path,
-				Reason: "sample file",
+				Path:     cand.path,
+				Reason:   "sample file",
+				identity: classifiedIdentity(cand.path, before, beforeErr),
 			})
 			continue
 		}
@@ -399,6 +407,23 @@ func checkDirForPartialMarkers(ctx context.Context, allowedBaseDir, dir string) 
 func isUnpackingDirName(name string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(name))
 	return strings.HasPrefix(upper, "_UNPACK_") || strings.HasPrefix(upper, "_FAILED_")
+}
+
+// classifiedIdentity is the stat identity of the file at path that a scan
+// classified, before (from an lstat taken before it was probed, or the
+// error of that lstat): zero unless it was a regular file and the file at
+// path is still it after the probe, by inode, size and modification time,
+// as the file journal pins a file.
+func classifiedIdentity(path string, before os.FileInfo, beforeErr error) fileIdentity {
+	if beforeErr != nil || !before.Mode().IsRegular() {
+		return fileIdentity{}
+	}
+	id := fileIdentity{Size: before.Size(), ModTimeUnix: before.ModTime().UTC().UnixNano(), SysID: statSysID(before)}
+	after, err := os.Lstat(path)
+	if err != nil || id.SysID == "" || !fsjournal.Identity(id).Describes(after) {
+		return fileIdentity{}
+	}
+	return id
 }
 
 // IsSample reports whether a probed video file appears to be a sample based on

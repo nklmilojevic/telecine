@@ -331,6 +331,18 @@ type goldenWorld struct {
 	// sampleMin is the importer's sample threshold from the next start;
 	// zero is the default.
 	sampleMin time.Duration
+	// probing, when set, runs as each file is probed, before its result.
+	probing func(path string)
+}
+
+// goldenProber is stubSchedulerProber, with the world's probing hook.
+type goldenProber struct{ w *goldenWorld }
+
+func (p goldenProber) Probe(ctx context.Context, path string) (*domain.MediaInfo, error) {
+	if p.w.probing != nil {
+		p.w.probing(path)
+	}
+	return (&stubSchedulerProber{}).Probe(ctx, path)
 }
 
 func newGoldenWorld(t *testing.T, m goldenMedia) *goldenWorld {
@@ -379,7 +391,7 @@ func (w *goldenWorld) start() {
 			w.notes.mu.Unlock()
 			return w.notes, nil
 		},
-		RootFolders: roots, AllowedDownloadDirs: []string{w.dl}, Prober: &stubSchedulerProber{},
+		RootFolders: roots, AllowedDownloadDirs: []string{w.dl}, Prober: goldenProber{w},
 		ReadinessAge: 5 * time.Second, Clock: w.time, SampleMinDuration: w.sampleMin,
 	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {

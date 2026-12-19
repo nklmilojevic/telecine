@@ -371,6 +371,13 @@ func TestAnExternalTVImportWithASampleIsMarkedOnALaterPoll(t *testing.T) {
 		{"real video added", func(w *goldenWorld, dir string) {
 			seedFakeVideoFile(t, filepath.Join(dir, "Fallout.S01E01.Extended.1080p.WEB-DL.x264-GRP.mkv"), "another video", w.time().Add(-time.Minute))
 		}, 0},
+		{"recorded sample overwritten in place", func(w *goldenWorld, dir string) {
+			// The same inode, now holding something else.
+			p := filepath.Join(dir, "Sample", "fallout.s01e01.sample.mkv")
+			if err := os.WriteFile(p, []byte("a different file written over the sample"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
 		{"recorded sample replaced", func(w *goldenWorld, dir string) {
 			p := filepath.Join(dir, "Sample", "fallout.s01e01.sample.mkv")
 			if err := os.Remove(p); err != nil {
@@ -487,5 +494,42 @@ func TestAPartialImportIsNotMarkedWhenItsCleanupFinishes(t *testing.T) {
 	}
 	if marked := w.client.snapshotMarked(); len(marked) != 0 {
 		t.Fatalf("marked %v, want a partly imported download left unmarked", marked)
+	}
+}
+
+// A sample replaced while the import's scan probes it is not recorded as
+// the sample the scan skipped: the file now at its path was never
+// classified, so a retried mark keeps the download.
+func TestASampleReplacedWhileItIsScannedKeepsTheDownload(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	w.client.markMovesOut = true
+	c := &markerClient{goldenClient: w.client, category: "imported", failListing: 2}
+	w.wrap = func(*goldenClient) download.Client { return c }
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	dir := filepath.Join(w.dl, title)
+	w.video(title)
+	sample := filepath.Join(dir, "Sample", "fallout.s01e01.sample.mkv")
+	seedFakeVideoFile(t, sample, "sample", w.time().Add(-time.Minute))
+	replaced := false
+	w.probing = func(path string) {
+		if filepath.Base(path) != filepath.Base(sample) || replaced {
+			return
+		}
+		replaced = true
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+		seedFakeVideoFile(t, path, "a full episode put where the sample was", w.time().Add(-time.Minute))
+	}
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 || !replaced {
+		t.Fatalf("poll = %+v, %v, replaced %v; want the import, with the sample replaced as it was probed", res, err, replaced)
+	}
+	w.probing = nil
+	for range 2 {
+		w.mustPoll()
+	}
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v, want a download holding a file the scan never classified left unmarked", marked)
 	}
 }

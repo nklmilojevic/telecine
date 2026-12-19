@@ -43,9 +43,10 @@ type episodeImportPlan struct {
 	// episode file there: imported without a placement, so they count for
 	// the import but prove nothing about removing the download.
 	Present map[string]int64 `json:"present,omitempty"`
-	// Samples are the videos the import's scan skipped as samples, with
-	// what each was when skipped: only a video recorded here, still that
-	// file, is left behind by design. A video in the download the import
+	// Samples are the videos the import's scan skipped as samples, each
+	// with the stat identity (inode, size, modification time) of the file
+	// the scan classified: only a video recorded here, still that file, is
+	// left behind by design. A video in the download the import
 	// neither imported nor recorded keeps it, however it would be judged
 	// now.
 	Samples map[string]fileIdentity `json:"samples,omitempty"`
@@ -808,11 +809,9 @@ func provenAsItIs(ctx context.Context, seriesDir string, plan episodeImportPlan,
 			dest = s.dest
 		} else {
 			if recorded, ok := plan.Samples[path]; ok {
-				same, err := recorded.matchesFile(ctx, path, info)
-				if err != nil {
-					return fmt.Errorf("verify sample %q the import skipped: %w", path, err)
-				}
-				if same {
+				// Still the file the scan classified: the same inode, size
+				// and modification time, as the file journal pins it.
+				if recorded.SysID != "" && fsjournal.Identity(recorded).Describes(info) {
 					continue
 				}
 				return fmt.Errorf("%w: %q is not the sample the import skipped", ErrEpisodeDownloadUnproven, path)
