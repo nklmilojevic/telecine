@@ -2212,3 +2212,74 @@ func TestMovieRetryDoesNotTakeLegacyHistoryAndMatchingBytesForAnImport(t *testin
 		t.Fatalf("the source's bytes are not in the library: %v", err)
 	}
 }
+
+// A legacy row whose file is under a series root registered inside the
+// movie's folder is not the movie's to retire: an upgrade is refused, and
+// that file and its row stay.
+func TestImportRefusesToRetireAFileInASeriesRootInsideTheMovieFolder(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	nowStr := env.now.Format(time.RFC3339Nano)
+
+	tvRoot := filepath.Join(env.movie.Path, "TV")
+	if _, err := env.store.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path: tvRoot, Accessible: 1, MediaType: string(domain.MediaTypeSeries), CreatedAt: nowStr, UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolderWithMediaType: %v", err)
+	}
+	episode := filepath.Join(tvRoot, "Show", "Show S01E01.mkv")
+	if err := os.MkdirAll(filepath.Dir(episode), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	generateTestVideo(t, episode, 2, oldTime)
+	rel, err := filepath.Rel(env.movie.Path, episode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := env.store.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: env.movie.ID, RelativePath: filepath.ToSlash(rel), Path: episode, Size: 1234,
+		DateAdded: nowStr, QualityJson: "{}", LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateMovieFile: %v", err)
+	}
+
+	release := filepath.Join(env.downloadDir, "Arrival.2016.1080p.BluRay.x264-GROUP")
+	generateTestVideo(t, filepath.Join(release, "Arrival.2016.1080p.BluRay.x264-GROUP.mkv"), 3, oldTime)
+	td := domain.NewTrackedDownload("dl-series-root", 1, "Arrival.2016.1080p.BluRay.x264-GROUP", domain.ProtocolTorrent, env.now)
+	res, err := newTestImporter(env).ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:      "dl-series-root",
+		Title:           "Arrival.2016.1080p.BluRay.x264-GROUP",
+		SourcePath:      release,
+		MovieID:         env.movie.ID,
+		Protocol:        domain.ProtocolTorrent,
+		TrackedDownload: &td,
+	})
+	if !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("ImportDownload err = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+	if res == nil || res.TrackedDownload == nil || res.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
+		t.Fatalf("ImportDownload = %+v, want import blocked", res)
+	}
+	if _, err := os.Stat(episode); err != nil {
+		t.Fatalf("the file in the series root: %v", err)
+	}
+	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(ctx, env.movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ID != row.ID || rows[0].Path != episode {
+		t.Fatalf("movie files = %+v, want only the row in the series root", rows)
+	}
+	entries, err := os.ReadDir(env.movie.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "TV" {
+			t.Fatalf("movie folder holds %q, want nothing placed", e.Name())
+		}
+	}
+}
