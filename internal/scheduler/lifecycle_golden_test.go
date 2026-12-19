@@ -328,6 +328,9 @@ type goldenWorld struct {
 	notes    *goldenNotifier
 	indexer  *goldenIndexer
 	steps    []map[string]any
+	// sampleMin is the importer's sample threshold from the next start;
+	// zero is the default.
+	sampleMin time.Duration
 }
 
 func newGoldenWorld(t *testing.T, m goldenMedia) *goldenWorld {
@@ -377,7 +380,7 @@ func (w *goldenWorld) start() {
 			return w.notes, nil
 		},
 		RootFolders: roots, AllowedDownloadDirs: []string{w.dl}, Prober: &stubSchedulerProber{},
-		ReadinessAge: 5 * time.Second, Clock: w.time,
+		ReadinessAge: 5 * time.Second, Clock: w.time, SampleMinDuration: w.sampleMin,
 	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		w.t.Fatal(err)

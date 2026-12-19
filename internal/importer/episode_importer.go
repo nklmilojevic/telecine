@@ -490,6 +490,27 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 		}
 		slices.Sort(plan.Unmatched)
+		// The samples the scan skipped, as they are now: what a later
+		// proof may leave behind. One whose identity cannot be read is not
+		// recorded, and keeps the download.
+		for _, skipped := range scanRes.SkippedSamples {
+			path := filepath.Clean(skipped.Path)
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			id, err := captureFileIdentityFromSnapshot(ctx, path, info)
+			if err != nil {
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
+				continue
+			}
+			if plan.Samples == nil {
+				plan.Samples = make(map[string]fileIdentity, len(scanRes.SkippedSamples))
+			}
+			plan.Samples[path] = id
+		}
 		if err := imp.recordEpisodePlan(ctx, req.JobID, plan, now); err != nil {
 			return result, err
 		}

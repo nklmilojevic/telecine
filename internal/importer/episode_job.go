@@ -43,6 +43,12 @@ type episodeImportPlan struct {
 	// episode file there: imported without a placement, so they count for
 	// the import but prove nothing about removing the download.
 	Present map[string]int64 `json:"present,omitempty"`
+	// Samples are the videos the import's scan skipped as samples, with
+	// what each was when skipped: only a video recorded here, still that
+	// file, is left behind by design. A video in the download the import
+	// neither imported nor recorded keeps it, however it would be judged
+	// now.
+	Samples map[string]fileIdentity `json:"samples,omitempty"`
 	// Receipts are videos the job's import committed without a placement,
 	// by source: a video the library already held as a hard link of the
 	// source, and the videos an import recorded before download jobs
@@ -307,6 +313,15 @@ func (imp *Importer) recordEpisodePlan(ctx context.Context, jobID int64, plan ep
 			// anything of the retry commits.
 			next.Unplaced = slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(next.Unplaced), plan.Unplaced...))))
 			next.Unmatched = slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(next.Unmatched), plan.Unmatched...))))
+			// A sample a retry's scan skipped is recorded as that scan saw
+			// it.
+			if len(plan.Samples) > 0 {
+				next.Samples = maps.Clone(next.Samples)
+				if next.Samples == nil {
+					next.Samples = make(map[string]fileIdentity, len(plan.Samples))
+				}
+				maps.Copy(next.Samples, plan.Samples)
+			}
 		}
 		return writeEpisodePlan(ctx, q, cur, next, now)
 	})
@@ -720,17 +735,7 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		// An external download's plan records no inventory, so the
 		// download is checked as it is now: every video in it is one this
 		// job imported, still the library copy its import proved.
-		row, err := q.GetSeries(ctx, r.SeriesID)
-		if err != nil {
-			return fmt.Errorf("get series %d: %w", r.SeriesID, err)
-		}
-		runtime := seriesFromSQLC(row).Runtime
-		sample := func(path string) (bool, error) {
-			// The rule the import's scan skipped samples by.
-			isSample, _, err := classifySample(ctx, imp.prober, path, runtime, imp.cfg.SampleMinDuration)
-			return isSample, err
-		}
-		return provenAsItIs(ctx, r.SeriesDir, plan, current, proven, standing, survives, sample)
+		return provenAsItIs(ctx, r.SeriesDir, plan, current, proven, standing, survives)
 	}
 	for path, info := range current {
 		// Recorded videos may be gone after a move; any other video, or
@@ -783,13 +788,13 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 // proven by its placement or receipt (proven), or one the library already
 // held as this episode's file (standing, for a video planned as present),
 // and is still that library copy, the same file or, for a copy, the same
-// bytes. A video nothing imported is passed over only when sample, the
-// rule the import's scan skipped samples by, says it is one. Any other
-// video the job never imported, or one put at an imported video's path
-// since, refuses the mark.
+// bytes. A video nothing imported is passed over only when the import
+// recorded skipping it as a sample (plan.Samples) and it is still that
+// file; nothing is judged anew, so a setting changed since cannot change
+// the outcome. Any other video, one put at an imported video's or a
+// recorded sample's path since among them, refuses the mark.
 func provenAsItIs(ctx context.Context, seriesDir string, plan episodeImportPlan, current map[string]os.FileInfo,
-	proven map[string]episodeVideoBinding, standing map[string]standingImport, survives func(path, dest string) error,
-	sample func(path string) (bool, error)) error {
+	proven map[string]episodeVideoBinding, standing map[string]standingImport, survives func(path, dest string) error) error {
 	for _, path := range slices.Sorted(maps.Keys(current)) {
 		info := current[path]
 		var dest string
@@ -802,12 +807,15 @@ func provenAsItIs(ctx context.Context, seriesDir string, plan episodeImportPlan,
 			}
 			dest = s.dest
 		} else {
-			skipped, err := sample(path)
-			if err != nil {
-				return fmt.Errorf("verify download video %q: %w", path, err)
-			}
-			if skipped {
-				continue
+			if recorded, ok := plan.Samples[path]; ok {
+				same, err := recorded.matchesFile(ctx, path, info)
+				if err != nil {
+					return fmt.Errorf("verify sample %q the import skipped: %w", path, err)
+				}
+				if same {
+					continue
+				}
+				return fmt.Errorf("%w: %q is not the sample the import skipped", ErrEpisodeDownloadUnproven, path)
 			}
 			return fmt.Errorf("%w: %q has no import of this download", ErrEpisodeDownloadUnproven, path)
 		}

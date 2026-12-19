@@ -320,9 +320,17 @@ func scanDownloadMedia(
 		if err := ctx.Err(); err != nil {
 			return DownloadScanResult{}, err
 		}
-		isSample, mi, err := classifySample(ctx, prober, cand.path, runtimeMinutes, sampleMinDuration)
-		if err != nil {
-			return DownloadScanResult{}, err
+		var mi *domain.MediaInfo
+		var isSample bool
+		if prober != nil {
+			probed, err := prober.Probe(ctx, cand.path)
+			if err != nil {
+				return DownloadScanResult{}, fmt.Errorf("probe candidate %q: %w", cand.path, err)
+			}
+			mi = probed
+			isSample = IsSample(cand.path, mi, runtimeMinutes, sampleMinDuration)
+		} else {
+			isSample = HasSampleName(cand.path)
 		}
 		if isSample {
 			skippedSamples = append(skippedSamples, SkippedImportFile{
@@ -391,22 +399,6 @@ func checkDirForPartialMarkers(ctx context.Context, allowedBaseDir, dir string) 
 func isUnpackingDirName(name string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(name))
 	return strings.HasPrefix(upper, "_UNPACK_") || strings.HasPrefix(upper, "_FAILED_")
-}
-
-// classifySample is the scan's rule for whether the video at path is a
-// sample it skips: by its probed runtime against runtimeMinutes and
-// sampleMinDuration where a prober is set, by its name otherwise. It returns
-// the probed media info too. Whatever else decides what a scan skipped (a
-// mark's proof of what an import left behind) calls this, so the two agree.
-func classifySample(ctx context.Context, prober mediainfo.Prober, path string, runtimeMinutes int, sampleMinDuration time.Duration) (bool, *domain.MediaInfo, error) {
-	if prober == nil {
-		return HasSampleName(path), nil, nil
-	}
-	mi, err := prober.Probe(ctx, path)
-	if err != nil {
-		return false, nil, fmt.Errorf("probe candidate %q: %w", path, err)
-	}
-	return IsSample(path, mi, runtimeMinutes, sampleMinDuration), mi, nil
 }
 
 // IsSample reports whether a probed video file appears to be a sample based on
