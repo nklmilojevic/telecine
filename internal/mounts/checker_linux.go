@@ -129,7 +129,13 @@ func linuxFDInfoMountID(path string) (uint64, error) {
 		return 0, fmt.Errorf("open O_PATH %q: %w", path, err)
 	}
 	defer func() { _ = unix.Close(fd) }()
+	return FDMountID(fd)
+}
 
+// FDMountID is the mount ID of the open descriptor fd, as
+// /proc/self/fdinfo gives it, for a system or sandbox without statx mount
+// IDs.
+func FDMountID(fd int) (uint64, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
 	if err != nil {
 		return 0, fmt.Errorf("read /proc/self/fdinfo/%d: %w", fd, err)
