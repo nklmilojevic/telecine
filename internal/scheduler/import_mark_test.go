@@ -223,6 +223,9 @@ func TestAWholeImportAfterABlockIsToldWhenItsMessagesWereNotWritten(t *testing.T
 	// Blocked as a movie short of room is: its message titled "Import
 	// blocked".
 	w.exec(`UPDATE download_jobs SET status_messages = replace(status_messages, '"Import failed"', '"Import blocked"') WHERE state = 'import_blocked'`)
+	// And an obsolete message besides, which the import's own message
+	// write drops: that write has something to do.
+	w.exec(`UPDATE download_jobs SET status_messages = json_insert(status_messages, '$[#]', json('{"title":"Earlier notice","messages":["obsolete"]}')) WHERE state = 'import_blocked'`)
 	if q := w.svc.TrackedDownloads(); len(q) != 1 || !slices.ContainsFunc(q[0].StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == "Import blocked" }) {
 		t.Fatalf("queue %+v, want the download blocked", q)
 	}
@@ -237,10 +240,13 @@ func TestAWholeImportAfterABlockIsToldWhenItsMessagesWereNotWritten(t *testing.T
 			cancel()
 		}
 	})
-	_, _ = w.svc.RefreshMonitoredDownloads(ctx)
+	_, perr := w.svc.RefreshMonitoredDownloads(ctx)
 	w.st.SetCommitHook(nil)
-	if rows := w.rows(`SELECT id FROM download_jobs WHERE state = 'imported'`); len(rows) != 1 {
-		t.Fatalf("jobs %v, want the import committed", w.rows(`SELECT state FROM download_jobs`))
+	if rows := w.rows(`SELECT id FROM download_jobs WHERE state = 'imported' AND status_messages LIKE '%Earlier notice%'`); len(rows) != 1 || ctx.Err() == nil {
+		t.Fatalf("poll %v, jobs %v; want the import committed and its message write cancelled", perr, w.rows(`SELECT state, status_messages FROM download_jobs`))
+	}
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v by the interrupted poll", marked)
 	}
 	for range 2 {
 		w.mustPoll()
