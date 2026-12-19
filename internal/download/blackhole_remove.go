@@ -382,6 +382,9 @@ func (r *treeRemover) checkMount(dir *os.File, name string) error {
 		return r.refuse(fmt.Sprintf("folder %q could not be looked at (%v)", dir.Name(), err))
 	}
 	mount, err := mountBoundary(int(dir.Fd()), name, uint64(st.Dev)) //nolint:gosec,unconvert // Dev is int32 on macOS, never negative
+	if nerr := r.outOfDescriptors(err, fmt.Sprintf("telling whether %q is a mount", name)); nerr != nil {
+		return nerr
+	}
 	if err != nil {
 		return r.refuse(fmt.Sprintf("whether %q in the blackhole item is a mount could not be told (%v)", name, err))
 	}

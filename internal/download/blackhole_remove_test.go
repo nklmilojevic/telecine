@@ -773,6 +773,23 @@ func TestARemovalOutOfDescriptorsIsAFailureThatRemovedNothing(t *testing.T) {
 	wantContent(t, w.item("movie.mkv"), "x")
 }
 
+// Running out of descriptors while telling whether a folder of the item is
+// a mount (opening /proc/self/fdinfo or the folder where statx is denied)
+// is a failure that removed nothing, as any other open is, not a refusal
+// of the item.
+func TestOutOfDescriptorsTellingAMountIsAFailureThatRemovedNothing(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	mountBoundary = func(int, string, uint64) (bool, error) {
+		return false, fmt.Errorf("mount of %q: read /proc/self/fdinfo/9: %w", pinnedItem, unix.EMFILE)
+	}
+	err := w.remove()
+	if !errors.Is(err, ErrRequestFailed) || !errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
+		t.Fatalf("removal: %v, want a failure that removed nothing", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+}
+
 // An item the removal stopped in, inside the private folder, which cannot
 // go back because its name was taken meanwhile, stays in the private
 // folder, and the error says where.
