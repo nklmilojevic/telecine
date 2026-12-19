@@ -203,3 +203,49 @@ func TestAnImportKeptForAnUnmatchedVideoIsNeverMarked(t *testing.T) {
 		t.Fatalf("messages %+v, want the import warning", queue[0].StatusMessages)
 	}
 }
+
+// A download blocked once and then imported whole, whose import committed
+// but whose messages could not be written after it, is told it finished,
+// once: the block's "Import blocked" message is gone once the import
+// starts, so the job does not read as an import that kept part of its
+// download.
+func TestAWholeImportAfterABlockIsToldWhenItsMessagesWereNotWritten(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	w.client.markMovesOut = true
+	c := &markerClient{goldenClient: w.client, category: "imported"}
+	w.wrap = func(*goldenClient) download.Client { return c }
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	if err := goldenMovie.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	w.mustPoll()
+	// Blocked as a movie short of room is: its message titled "Import
+	// blocked".
+	w.exec(`UPDATE download_jobs SET status_messages = replace(status_messages, '"Import failed"', '"Import blocked"') WHERE state = 'import_blocked'`)
+	if q := w.svc.TrackedDownloads(); len(q) != 1 || !slices.ContainsFunc(q[0].StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == "Import blocked" }) {
+		t.Fatalf("queue %+v, want the download blocked", q)
+	}
+	w.video(title)
+	// The first commit after the job is imported and its cleanup done
+	// fails: the import's own message write, where one is left to make.
+	ctx, cancel := context.WithCancel(w.ctx)
+	defer cancel()
+	w.st.SetCommitHook(func() {
+		if len(w.rows(`SELECT id FROM download_jobs WHERE state = 'imported'`)) == 1 &&
+			len(w.rows(`SELECT id FROM file_ops WHERE status IN ('intent', 'applied')`)) == 0 {
+			cancel()
+		}
+	})
+	_, _ = w.svc.RefreshMonitoredDownloads(ctx)
+	w.st.SetCommitHook(nil)
+	if rows := w.rows(`SELECT id FROM download_jobs WHERE state = 'imported'`); len(rows) != 1 {
+		t.Fatalf("jobs %v, want the import committed", w.rows(`SELECT state FROM download_jobs`))
+	}
+	for range 2 {
+		w.mustPoll()
+	}
+	if marked := w.client.snapshotMarked(); len(marked) != 1 {
+		t.Fatalf("marked %v, want the whole import told once", marked)
+	}
+}

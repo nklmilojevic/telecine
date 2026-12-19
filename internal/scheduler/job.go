@@ -906,6 +906,15 @@ func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, 
 		job, err := s.blockJob(ctx, job, title, msg, now)
 		return job, false, err
 	}
+	if hasMessage(job, importKeptPart) {
+		// A block's message says nothing of the import that starts now.
+		// Left on a job this import leaves imported, before its own
+		// messages are written, it would read as a kept part.
+		var err error
+		if job, err = s.setJobMessage(ctx, job, importKeptPart, nil, now); err != nil {
+			return job, false, err
+		}
+	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
 		// An import this process did not finish: the journal recovered
 		// it. It starts again.
