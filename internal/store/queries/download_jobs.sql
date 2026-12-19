@@ -57,8 +57,10 @@ ORDER BY j.id;
 
 -- name: ListDownloadJobWireKeys :many
 -- Every job ever made, with the client and download ID its queue entry was
--- named by before queue IDs were stored.
-SELECT id, client_id, download_id FROM download_jobs ORDER BY id;
+-- named by before queue IDs were stored, in the order that queue listed
+-- live jobs (ListLiveDownloadJobs).
+SELECT id, client_id, download_id, state FROM download_jobs
+ORDER BY rtrim(added_at, 'Z'), id;
 
 -- name: DownloadJobQueueIDTaken :one
 SELECT EXISTS (SELECT 1 FROM download_jobs WHERE queue_id = sqlc.arg(queue_id)) AS taken;

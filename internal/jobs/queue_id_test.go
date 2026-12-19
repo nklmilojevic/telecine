@@ -185,13 +185,14 @@ func TestASharedWireIDStaysRetiredForJobsMadeLater(t *testing.T) {
 
 // Upgrade from v0.4.0 with a reused download ID: the ended first job and
 // the live later one were both shown under the download's unsuffixed wire
-// ID, so it names neither after the backfill, rather than going to the
-// ended job a client's request for the live one would then miss.
-func TestAReusedDownloadIDsWireIDIsRetiredOnUpgrade(t *testing.T) {
+// ID, which the old queue resolved to the live one. The live job keeps it
+// after the backfill, rather than the ended job, which a client's request
+// for the live entry would then miss.
+func TestAReusedDownloadIDsWireIDStaysWithItsLiveJobOnUpgrade(t *testing.T) {
 	ctx := context.Background()
 	st := openStore(t)
 	stamp := now.Format("2006-01-02T15:04:05Z")
-	for _, state := range []string{"failed", "downloading"} {
+	for _, state := range []string{"ignored", "downloading"} {
 		if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO download_jobs (client_id, download_id, client_download_id, generation, origin, media_type,
 			movie_id, state, added_at, created_at, updated_at) VALUES (1, 'REUSED', 'REUSED', '', 'grab', 'movie', 7, ?, ?, ?, ?)`,
 			state, stamp, stamp, stamp); err != nil {
@@ -202,8 +203,8 @@ func TestAReusedDownloadIDsWireIDIsRetiredOnUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	wire := QueueIDFor(1, "REUSED")
-	if got := queueIDHolders(t, st, wire); len(got) != 0 {
-		t.Fatalf("jobs %v hold the reused download's wire ID %d, which v0.4.0 showed for the live one", got, wire)
+	if got := queueIDHolders(t, st, wire); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("jobs %v hold the reused download's wire ID %d, want the live job 2 the old queue resolved it to", got, wire)
 	}
 }
 

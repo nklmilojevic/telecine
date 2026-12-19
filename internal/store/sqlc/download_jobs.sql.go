@@ -446,17 +446,20 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 }
 
 const listDownloadJobWireKeys = `-- name: ListDownloadJobWireKeys :many
-SELECT id, client_id, download_id FROM download_jobs ORDER BY id
+SELECT id, client_id, download_id, state FROM download_jobs
+ORDER BY rtrim(added_at, 'Z'), id
 `
 
 type ListDownloadJobWireKeysRow struct {
 	ID         int64  `json:"id"`
 	ClientID   int64  `json:"client_id"`
 	DownloadID string `json:"download_id"`
+	State      string `json:"state"`
 }
 
 // Every job ever made, with the client and download ID its queue entry was
-// named by before queue IDs were stored.
+// named by before queue IDs were stored, in the order that queue listed
+// live jobs (ListLiveDownloadJobs).
 func (q *Queries) ListDownloadJobWireKeys(ctx context.Context) ([]ListDownloadJobWireKeysRow, error) {
 	rows, err := q.db.QueryContext(ctx, listDownloadJobWireKeys)
 	if err != nil {
@@ -466,7 +469,12 @@ func (q *Queries) ListDownloadJobWireKeys(ctx context.Context) ([]ListDownloadJo
 	items := []ListDownloadJobWireKeysRow{}
 	for rows.Next() {
 		var i ListDownloadJobWireKeysRow
-		if err := rows.Scan(&i.ID, &i.ClientID, &i.DownloadID); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClientID,
+			&i.DownloadID,
+			&i.State,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

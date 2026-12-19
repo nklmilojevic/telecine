@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"strings"
 
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -43,16 +44,20 @@ func preferredQueueID(id, clientID int64, downloadID string, firstID int64) int6
 //
 // Before queue IDs were stored (v0.4.0), every job was shown under its
 // wire ID, QueueIDFor of its client and download ID, with no job suffix,
-// whatever generation of a reused download ID it was. So no job is ever
-// given another job's wire ID: a job keeps its own wire ID when no other
-// job ever made has it and no job holds it, and otherwise gets its
-// preferred ID or the next one after it that no job holds and that is no
-// job's wire ID. A wire ID two jobs share (a reused download ID, or two
-// whose hashes collide) is retired: it goes to neither, nor to any job made
-// later, so a request a client cached for it reaches no job. Jobs are never
-// deleted and their download IDs never change, so what is retired stays
-// retired. Jobs made before IDs were stored are all given theirs in one
-// call before any new job is (Create does so before it inserts).
+// and a request for a wire ID reached the oldest live job that had it. So
+// a wire ID is given only as that queue resolved it:
+//   - one that jobs of two downloads share (their hashes collide) is
+//     retired, given to none of them nor to any job made later, so a
+//     request a client cached for it reaches no job;
+//   - one the generations of one reused download share goes to the oldest
+//     of them still live, which the old queue reached by it, or, none
+//     live, to the first of them it is free for.
+//
+// A job that does not get its wire ID gets its preferred ID, or the next
+// one after it that no job holds and that is no job's wire ID. Jobs are
+// never deleted and their download IDs never change, so what is retired
+// stays retired. Jobs made before IDs were stored are all given theirs in
+// one call before any new job is (Create does so before it inserts).
 func AssignQueueIDs(ctx context.Context, q *sqlc.Queries) error {
 	missing, err := q.ListDownloadJobsWithoutQueueID(ctx)
 	if err != nil {
@@ -65,16 +70,38 @@ func AssignQueueIDs(ctx context.Context, q *sqlc.Queries) error {
 	if err != nil {
 		return fmt.Errorf("list download job wire IDs: %w", err)
 	}
+	type wire struct {
+		clientID   int64
+		downloadID string
+		shared     bool  // by jobs of two downloads: retired
+		owner      int64 // the oldest live job of the one download, or 0
+	}
+	wires := make(map[int64]*wire, len(keys))
 	wireOf := make(map[int64]int64, len(keys))
-	wired := make(map[int64]int, len(keys))
 	for _, k := range keys {
-		wireOf[k.ID] = QueueIDFor(k.ClientID, k.DownloadID)
-		wired[wireOf[k.ID]]++
+		id := QueueIDFor(k.ClientID, k.DownloadID)
+		wireOf[k.ID] = id
+		w, ok := wires[id]
+		if !ok {
+			w = &wire{clientID: k.ClientID, downloadID: k.DownloadID}
+			wires[id] = w
+		}
+		if w.clientID != k.ClientID || w.downloadID != k.DownloadID {
+			w.shared = true
+		}
+		switch domain.DownloadJobState(k.State) {
+		case domain.DownloadJobRemoved, domain.DownloadJobIgnored, domain.DownloadJobGone:
+		default:
+			if w.owner == 0 {
+				w.owner = k.ID
+			}
+		}
 	}
 	// free reports whether id may be given to the job jobID: no job holds
-	// it, and it is the wire ID of no other job.
+	// it, and it is no job's wire ID but jobID's own, which the old queue
+	// resolved to jobID.
 	free := func(id, jobID int64) (bool, error) {
-		if others := wired[id]; others > 1 || others == 1 && wireOf[jobID] != id {
+		if w, ok := wires[id]; ok && (w.shared || wireOf[jobID] != id || w.owner != 0 && w.owner != jobID) {
 			return false, nil
 		}
 		taken, err := q.DownloadJobQueueIDTaken(ctx, sql.NullInt64{Int64: id, Valid: true})
