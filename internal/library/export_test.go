@@ -64,3 +64,13 @@ func FakeMounts(t *testing.T, same func(dir, path string) bool) {
 func OpenOpsUnder(ctx context.Context, st *store.Store, path string, self fsjournal.Media) ([]fsjournal.Media, error) {
 	return openOpsUnder(ctx, st, path, self)
 }
+
+// HideOwnRules makes every destination folder state none of its spelling
+// rules, as a filesystem that keeps no casefold flag does, so only probing
+// can tell them.
+func HideOwnRules(t *testing.T) {
+	t.Helper()
+	old := ownRulesOf
+	ownRulesOf = func(string) (spellingRules, bool, bool) { return spellingRules{}, false, false }
+	t.Cleanup(func() { ownRulesOf = old })
+}
