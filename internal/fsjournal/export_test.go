@@ -28,6 +28,11 @@ var (
 	DecodeIdentity  = decodeIdentity
 )
 
+// RecycleProbePath is the probe name a recycling op with id uses in dir.
+func RecycleProbePath(dir string, id int64) string {
+	return recycleProbePath(dir, &op{id: id})
+}
+
 func (id Identity) Encode() string { return id.encode() }
 
 func (id Identity) MatchesFile(ctx context.Context, fsys PathFS, path string, info fs.FileInfo) (bool, error) {
@@ -45,5 +50,5 @@ func CopyAtomic(ctx context.Context, fsys PathFS, src, dst string, want Identity
 	if staged != nil {
 		hook = func(id Identity, _, _ File) error { return staged(id) }
 	}
-	return copyAtomic(ctx, fsys, src, dst, tempPathFor(dst), want, false, nil, hook)
+	return copyAtomic(ctx, fsys, src, dst, tempPathFor(dst), want, copyFresh, nil, hook)
 }

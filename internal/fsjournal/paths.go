@@ -36,6 +36,15 @@ func tempPathFor(dst string) string {
 	return filepath.Join(dir, truncateUTF8Bytes(base, budget)+hashTag+TempFileSuffix)
 }
 
+// publishTempPath is the temp file group creates for content it publishes
+// at dst by a rename: its tag is a digest of the group's ID and dst, so no
+// file the group did not create for that rename has the name by chance.
+func publishTempPath(dst, group string) string {
+	dst = filepath.Clean(dst)
+	sum := sha256.Sum256([]byte(group + "\x00" + dst))
+	return tempPathFor(dst + "." + hex.EncodeToString(sum[:8]))
+}
+
 // opTempPath is where the op with row id stages a copy for dst: next to
 // dst, named for the op, so no other op's cleanup reaches it.
 func opTempPath(dst string, id int64) string {

@@ -8,12 +8,29 @@ Self-contained local homelab sandbox for exercising the real `telecine` binary a
 # Build Telecine and run the full sandbox + user journeys script
 ./qa/run-qa.sh
 
-# Or launch the sandbox directly for interactive / Playwright testing
+# Or launch the sandbox directly for interactive / Playwright testing.
+# make build-ui embeds the web UI and installs the runner's web dependencies.
+make build-ui
 go build -o ./bin/telecine ./cmd/telecine
 go run ./qa/sandbox --work-dir /tmp/telecine-qa --telecine-bin ./bin/telecine --control-port 19090
 ```
 
-When ready, `qa/sandbox` prints a single `READY {...}` JSON line to stdout and exposes the control API on `http://127.0.0.1:19090`.
+Telecine runs with `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` set so that its HTTP and HTTPS requests off this machine go to a proxy that refuses them. This covers every client that uses these settings, including Go's default HTTP transport. It does not cover an indexer that a retained database configures with its own HTTP or SOCKS5 proxy: that client goes through the configured proxy, not the sandbox's. The proxy is not a network boundary. For a run that must be strictly offline, isolate the network as well (for example, run the sandbox in a container with no network). Before each start, and each restart, the sandbox turns off every subtitle provider a retained database has enabled, keeping its priority and settings. Enable one again after a restart if a test needs it.
+
+When ready, `qa/sandbox` prints a single `READY {"controlUrl":...}` line to stdout and exposes the control API on `http://127.0.0.1:19090`. The line holds no credentials: read the sandbox's API key and other state from `GET /_qa/state`.
+
+The journeys runner drives an installed Chrome or Chromium; `make build-ui` installs only `playwright-core`, not a browser. It defaults to `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, so on Linux or with another install location set `CHROME_PATH` to the browser executable.
+
+`./qa/run-qa.sh` runs `telecine doctor` after every journey. To do the same when you start the sandbox yourself, set both `QA_TELECINE_BIN` and `QA_DATA_DIR` before running the journeys (`QA_CONTROL_URL` points the runner at the sandbox's control API); with neither set, the runner says doctor is off, and setting only one of them is an error:
+
+```bash
+QA_CONTROL_URL=http://127.0.0.1:19090 \
+QA_TELECINE_BIN=./bin/telecine \
+QA_DATA_DIR=/tmp/telecine-qa/config \
+  node web/scripts/qa-user-journeys.mjs
+```
+
+`QA_DATA_DIR` is the sandbox's Telecine data directory, `<work-dir>/config`. Before each doctor run the runner waits for queued Radarr and Sonarr commands to finish, so an import still writing is not reported as a leftover; if they do not finish within two minutes, the journey fails with that reason instead.
 
 ## Components
 
@@ -38,7 +55,7 @@ When ready, `qa/sandbox` prints a single `READY {...}` JSON line to stdout and e
 | `POST /_qa/manual/drop` | Drops a real MKV into `<mediaDir>/downloads/<subdir>/<filename>`, returning `{folder, path}`. |
 | `GET /_qa/webhooks` | Lists recorded Chaski webhook deliveries (`{webhooks: [...]}`). |
 | `DELETE /_qa/webhooks` | Clears recorded Chaski webhooks. |
-| `POST /_qa/telecine/restart` | Restarts `bin/telecine` on the same `--data-dir` and ports, waiting for `/ping == 200`. |
+| `POST /_qa/telecine/restart` | Restarts `bin/telecine` on the same `--data-dir` and ports, waiting for `/ping == 200`. Like the first start, it turns off every subtitle provider the database has enabled before Telecine runs; their priority and settings stay. |
 | `GET /_qa/files` | Walks `<mediaDir>` and returns `{files: [{relPath, path, size, inode}]}`. |
 
 ## Hardened Container Verification

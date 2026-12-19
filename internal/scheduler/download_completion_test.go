@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -300,6 +301,9 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
 			t.Fatalf("a re-added item was removed on the old item's proof: %v", removed)
 		}
+		if marked := f.client.snapshotMarked(); len(marked) != 0 {
+			t.Fatalf("a re-added item was marked imported on the old item's import: %v", marked)
+		}
 	})
 
 	t.Run("reused download ID needs its own attempt", func(t *testing.T) {
@@ -456,9 +460,11 @@ func TestTVDownloadImportedWithoutProofIsNotReimportedOnLaterPolls(t *testing.T)
 		DownloadID: "42", Title: "Severance.S01E01.1080p.WEB-DL", OutputPath: packDir, Category: "tv",
 		Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, AddedAt: &addedAt, CanBeRemoved: true,
 	})
+	var svc *scheduler.Service
 	poll := func() scheduler.DownloadPollResult {
 		t.Helper()
-		svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		var err error
+		svc, err = scheduler.NewService(scheduler.ServiceConfig{
 			Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
 			RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
 			ReadinessAge: 5 * time.Second, Clock: func() time.Time { return now },
@@ -476,8 +482,11 @@ func TestTVDownloadImportedWithoutProofIsNotReimportedOnLaterPolls(t *testing.T)
 		t.Fatalf("first poll = %+v; want the release imported", res)
 	}
 	for i := range 2 {
-		if res := poll(); res.Imported != 0 {
-			t.Fatalf("poll %d after the import = %+v; want nothing imported again", i+2, res)
+		if res := poll(); res.Imported != 0 || res.Blocked != 0 {
+			t.Fatalf("poll %d after the import = %+v; want nothing imported again or blocked", i+2, res)
+		}
+		if queue := svc.ListTVQueue(); len(queue) != 1 || queue[0].ID != "42" || queue[0].State != domain.TrackedDownloadStateImported {
+			t.Fatalf("poll %d: TV queue %+v; want download 42 imported", i+2, queue)
 		}
 	}
 	if removed, marked := client.snapshotRemoved(), client.snapshotMarked(); len(removed) != 0 || len(marked) != 1 {
@@ -485,9 +494,11 @@ func TestTVDownloadImportedWithoutProofIsNotReimportedOnLaterPolls(t *testing.T)
 	}
 }
 
-// Two movie download clients colliding on the same numeric DownloadID ("77") must NOT let
-// client 1's completion short-circuit or delete client 2's download without importing client 2's movie.
-func TestMovieSameDownloadIDOnTwoClientsDoesNotSkipSecondImport(t *testing.T) {
+// Two NZBGet clients report the same numeric download ID ("77") and completion
+// time for different movies. Each client's item is its own job: client 1's
+// import neither stands in for nor removes client 2's download before client
+// 2's movie is imported.
+func TestMovieJobsOfTwoUsenetClientsSharingADownloadIDAreScopedToTheirClient(t *testing.T) {
 	ctx := context.Background()
 	// Each client times its completed job, the job's generation.
 	completedAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -537,7 +548,7 @@ func TestMovieSameDownloadIDOnTwoClientsDoesNotSkipSecondImport(t *testing.T) {
 	clientRow1 := seedMockDownloadClientRow(t, st, "nzbget-mv-1")
 	clientRow2 := seedMockDownloadClientRow(t, st, "nzbget-mv-2")
 	for _, id := range []int64{clientRow1.ID, clientRow2.ID} {
-		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, id); err != nil {
+		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET kind = 'nzbget', remove_completed_downloads = 1 WHERE id = ?`, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -548,10 +559,10 @@ func TestMovieSameDownloadIDOnTwoClientsDoesNotSkipSecondImport(t *testing.T) {
 	seedFakeVideoFile(t, filepath.Join(dirB, "Dune.2021.1080p.WEB-DL.x264-NZB2.mkv"), "dune-bytes", now.Add(-2*time.Minute))
 
 	dl1 := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: clientRow1.ID, Name: clientRow1.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
+		cfg: domain.DownloadClientConfig{ID: clientRow1.ID, Name: clientRow1.Name, Kind: domain.DownloadClientKindNZBGet, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
 	}
 	dl2 := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
+		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Kind: domain.DownloadClientKindNZBGet, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
 	}
 	dl1.setItems(download.DownloadItem{
 		DownloadID:   "77",
@@ -818,6 +829,14 @@ doneDrain1:
 			if q.Status != domain.TrackedDownloadStatusWarning || len(q.StatusMessages) == 0 {
 				t.Fatalf("live refresh must show pending movie cleanup as a warning: %+v", q)
 			}
+			if q.State != domain.TrackedDownloadStateImported {
+				t.Fatalf("live refresh state = %s, want imported once the movie file is committed", q.State)
+			}
+			i := slices.IndexFunc(q.StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == "Import cleanup unfinished" })
+			if i < 0 || len(q.StatusMessages[i].Messages) == 0 ||
+				!strings.Contains(q.StatusMessages[i].Messages[0], "file operations left pending") {
+				t.Fatalf("live refresh warning = %+v, want the unfinished cleanup", q.StatusMessages)
+			}
 		}
 	}
 	if !foundPostCommit {
@@ -883,5 +902,65 @@ doneDrain2:
 	webhookMu.Unlock()
 	if hits2 != 1 {
 		t.Fatalf("expected total webhook notifications to stay 1 (no duplicate on retry), got %d", hits2)
+	}
+}
+
+// A file that arrives in a grabbed download after its import, under an
+// unchanged title, keeps the download: the removal proof checks what the
+// download holds now, not only the title the client reports.
+func TestAFileArrivedAfterTheImportKeepsAGrabbedDownload(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openTestStore(t, tmp)
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	_, series, episodes := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	clientRow := seedMockDownloadClientRow(t, st, "qbit")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, clientRow.ID); err != nil {
+		t.Fatal(err)
+	}
+	const title = "Severance.S01E01.1080p.WEB-DL"
+	seedTVGrab(t, st, series.ID, clientRow.ID, "42", title, episodes[0].ID)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	addedAt := now.Add(-time.Hour)
+	dir := filepath.Join(dlDir, title)
+	seedFakeVideoFile(t, filepath.Join(dir, title+".mkv"), "episode one", now.Add(-time.Minute))
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: clientRow.ID, Name: clientRow.Name, Enabled: true, RemoveCompletedDownloads: true}}
+	item := download.DownloadItem{
+		DownloadID: "42", Title: title, OutputPath: dir, Category: "tv",
+		Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, AddedAt: &addedAt,
+	}
+	client.setItems(item)
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+		RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
+		ReadinessAge: 5 * time.Second, Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seeding: the client may not remove it yet.
+	if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 {
+		t.Fatalf("import poll = %+v, %v", res, err)
+	}
+	seedFakeVideoFile(t, filepath.Join(dir, "Severance.S01E02.1080p.WEB-DL.mkv"), "episode two", now.Add(-time.Minute))
+	item.CanBeRemoved = true
+	client.setItems(item)
+	if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 0 {
+		t.Fatalf("poll after a file arrived = %+v, %v; want nothing imported again", res, err)
+	}
+	if removed := client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("download removed with a file its import never saw: %v", removed)
+	}
+	if got, err := st.ReadQueries().GetEpisode(ctx, episodes[1].ID); err != nil || got.EpisodeFileID.Valid {
+		t.Fatalf("episode 2 = %+v, %v; want it left for a manual import", got.EpisodeFileID, err)
+	}
+	// The late file is why: the queue says so.
+	queue := svc.ListTVQueue()
+	if len(queue) != 1 || !slices.ContainsFunc(queue[0].StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool {
+		return m.Title == "Download kept in client" && slices.ContainsFunc(m.Messages, func(s string) bool {
+			return strings.Contains(s, "Severance.S01E02.1080p.WEB-DL.mkv") && strings.Contains(s, "was added after the import")
+		})
+	}) {
+		t.Fatalf("queue %+v, want the download kept for the file added after the import", queue)
 	}
 }

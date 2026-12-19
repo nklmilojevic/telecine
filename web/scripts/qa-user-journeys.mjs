@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
-import { checkWithDoctor, findOrganizedMediaFiles } from './qa-journey-lib.mjs';
+import { checkWithDoctor, findOrganizedMediaFiles, waitForLibraryWritesToSettle } from './qa-journey-lib.mjs';
 
 const QA_CONTROL_URL = (process.env.QA_CONTROL_URL || 'http://127.0.0.1:19090').replace(/\/+$/, '');
 const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || '/tmp/telecine-qa-screenshots';
@@ -76,11 +76,12 @@ function slugify(str) {
 // ---------------------------------------------------------------------------
 
 function createQaClient(baseUrl) {
-	async function request(method, pathname, body) {
+	async function request(method, pathname, body, signal) {
 		const url = `${baseUrl}${pathname}`;
 		const opts = {
 			method,
-			headers: {}
+			headers: {},
+			signal
 		};
 		if (body !== undefined) {
 			opts.headers['Content-Type'] = 'application/json';
@@ -100,8 +101,8 @@ function createQaClient(baseUrl) {
 	}
 
 	return {
-		async getState() {
-			const st = await request('GET', '/_qa/state');
+		async getState({ signal } = {}) {
+			const st = await request('GET', '/_qa/state', undefined, signal);
 			if (!st || !st.telecineUrl) {
 				throw new Error(`Invalid /_qa/state payload: ${JSON.stringify(st)}`);
 			}
@@ -576,6 +577,33 @@ async function journey1AuthLifecycle(ctx) {
 // Journey 2 — Real-Scale Backup Migration via /migration
 // ---------------------------------------------------------------------------
 
+
+// missingFilesShown checks the missing-files section of the migration
+// report on screen: its heading count, and one listed entry for each path
+// the backup catalogs without a file, exactly those. It returns the count.
+// A report without the section shows none.
+async function missingFilesShown(page, mig, what) {
+	const want = [...mig.missingPaths].sort();
+	const heading = page.getByRole('heading', { name: /^Files missing on disk \(\d+\)$/ });
+	if ((await heading.count()) === 0) {
+		assert(want.length === 0, `${mig.tabLabel} ${what} lists no missing files, want ${want.length}`);
+		return 0;
+	}
+	const counted = Number.parseInt((await heading.textContent()).match(/\((\d+)\)/)[1], 10);
+	const section = heading.locator('xpath=..');
+	const paths = (await section.locator('ul > li span.font-mono').allTextContents()).map((p) => p.trim()).sort();
+	assert(
+		counted === want.length && paths.length === counted,
+		`${mig.tabLabel} ${what} heading says ${counted} missing files and lists ${paths.length}, want ${want.length}`
+	);
+	const wrong = paths.findIndex((p, i) => p !== want[i]);
+	assert(
+		wrong === -1,
+		`${mig.tabLabel} ${what} lists ${JSON.stringify(paths[wrong])} where the backup's missing files have ${JSON.stringify(want[wrong])}`
+	);
+	return counted;
+}
+
 async function journey2BackupMigration(ctx) {
 	const { page, state } = ctx;
 	assert(state.backups, 'Expected state.backups from /_qa/state');
@@ -583,17 +611,23 @@ async function journey2BackupMigration(ctx) {
 	await navSidebar(page, '/migration', 'Radarr migration');
 
 	const migrations = [
-		// missingFiles: file rows the sandbox backups list without creating the files.
-		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingFiles: 150 },
-		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingFiles: 500 },
+		// missingPaths: the file rows the sandbox backups list without creating the files.
+		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingPaths: state.backups.missingFiles?.radarr ?? [], fileRow: 'Movie files' },
+		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingPaths: state.backups.missingFiles?.sonarr ?? [], fileRow: 'Episode files' },
 		{
 			key: 'prowlarr',
 			tabLabel: 'Prowlarr',
 			heading: 'Prowlarr migration',
 			file: state.backups.prowlarr,
-			missingFiles: 0
+			missingPaths: []
 		}
 	];
+
+	// The sandbox's backups catalog 150 movie and 500 episode files they do not create.
+	assert(
+		migrations[0].missingPaths.length === 150 && migrations[1].missingPaths.length === 500,
+		`sandbox state lists ${migrations[0].missingPaths.length} Radarr and ${migrations[1].missingPaths.length} Sonarr missing files, want 150 and 500`
+	);
 
 	const importedSummaries = [];
 
@@ -623,14 +657,7 @@ async function journey2BackupMigration(ctx) {
 			.getByRole('heading', { name: 'Dry-run preview' })
 			.waitFor({ state: 'visible', timeout: 120000 });
 		const runImport = page.getByRole('button', { name: 'Run import now' });
-		const missingHeading = page.getByRole('heading', { name: /^Files missing on disk \(\d+\)$/ });
-		const listedMissing = (await missingHeading.count())
-			? Number.parseInt((await missingHeading.textContent()).match(/\((\d+)\)/)[1], 10)
-			: 0;
-		assert(
-			listedMissing === mig.missingFiles,
-			`${mig.tabLabel} preview listed ${listedMissing} missing files, want ${mig.missingFiles}`
-		);
+		const listedMissing = await missingFilesShown(page, mig, 'preview');
 		if (listedMissing > 0) {
 			assert(await runImport.isDisabled(), `${mig.tabLabel}: import must wait for the missing-files confirmation`);
 			await page.getByLabel(/Skip these \d+ files and import the rest/).check();
@@ -651,7 +678,30 @@ async function journey2BackupMigration(ctx) {
 		// Verify report table has rows
 		const rowCount = await page.locator('main table tbody tr').count();
 		assert(rowCount > 0, `Expected migration report rows for ${mig.tabLabel}`);
-		importedSummaries.push(`${mig.tabLabel}(${rowCount} entity rows, ${listedMissing} missing files skipped)`);
+		// The completion report, not the preview, says what the import skipped.
+		const skippedMissing = await missingFilesShown(page, mig, 'completion report');
+		assert(
+			skippedMissing === listedMissing,
+			`${mig.tabLabel} skipped ${skippedMissing} missing files, but the preview listed ${listedMissing}`
+		);
+		if (mig.fileRow) {
+			// Every file row the sandbox backups list is missing on disk, so
+			// the import skips them all and creates or updates none.
+			const cells = (
+				await page
+					.locator('main table tbody tr')
+					.filter({ has: page.getByRole('cell', { name: mig.fileRow, exact: true }) })
+					.locator('td')
+					.allTextContents()
+			).map((c) => c.trim());
+			assert(cells.length === 6, `${mig.tabLabel} completion report has no single ${mig.fileRow} row: ${JSON.stringify(cells)}`);
+			const [, created, updated, , skipped] = cells.map(Number);
+			assert(
+				created === 0 && updated === 0 && skipped === mig.missingPaths.length,
+				`${mig.tabLabel} completion report ${mig.fileRow}: created ${cells[1]}, updated ${cells[2]}, skipped ${cells[4]}; want 0, 0, ${mig.missingPaths.length}`
+			);
+		}
+		importedSummaries.push(`${mig.tabLabel}(${rowCount} entity rows, ${skippedMissing} missing files skipped)`);
 		await checkRouteHealth(page, `/migration (${mig.key} complete)`);
 	}
 
@@ -2058,7 +2108,17 @@ async function main() {
 				}
 			}
 
-			const doctorReport = runDoctor(state);
+			// Doctor reads the disk as it is; it runs once queued commands
+			// have finished, failed journeys included.
+			const unsettled = QA_TELECINE_BIN && QA_DATA_DIR ? await waitForLibraryWritesToSettle((opts) => qa.getState(opts)) : null;
+			if (unsettled) {
+				const r = results[results.length - 1];
+				r.detail = `doctor not run: ${unsettled}` + (r.status === 'PASS' ? '' : `\n${r.detail}`);
+				r.status = 'FAIL';
+				if (j.fatal) abortRemaining = true;
+				console.error(`✗ [${j.num}/${JOURNEYS.length}] ${unsettled}`);
+			}
+			const doctorReport = unsettled ? null : runDoctor(state);
 			if (doctorReport) {
 				const r = results[results.length - 1];
 				// Doctor exits non-zero for violations and for errors alike; its report says which.

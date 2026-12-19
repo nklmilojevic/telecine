@@ -126,3 +126,79 @@ func TestKeyPreservingCLIImportsRefuseServingLockAndPendingRotation(t *testing.T
 		})
 	}
 }
+
+// A destination whose database is a symlink keeps its serving lock beside
+// the file the link names; an import finds that lock there and refuses a
+// served destination before it reads the source.
+func TestImportsRefuseAServedDestinationWhoseDatabaseIsASymlink(t *testing.T) {
+	ctx := context.Background()
+	dir, realDir := t.TempDir(), t.TempDir()
+	realDB, dbPath := filepath.Join(realDir, "telecine.db"), filepath.Join(dir, "telecine.db")
+	st, err := store.Open(ctx, realDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	if err := os.Symlink(realDB, dbPath); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockServingDatabase(dbPath)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("platform does not support the database serving lock")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+
+	for _, importer := range []struct{ command, sourceFlag string }{
+		{"import-radarr", "--db"}, {"import-sonarr", "--from-db"},
+	} {
+		t.Run(importer.command, func(t *testing.T) {
+			var stderr strings.Builder
+			args := []string{importer.command, importer.sourceFlag, filepath.Join(dir, "unused.db"), "--data-dir", dir, "--preserve-api-key"}
+			code := run(ctx, args, io.Discard, &stderr, func(string) (string, bool) { return "", false })
+			if code != 1 || !strings.Contains(stderr.String(), "acquire serving lock") {
+				t.Fatalf("exit %d: %s, want the serving lock refusal", code, stderr.String())
+			}
+		})
+	}
+}
+
+// The serving lock is shared across a database's spellings: a lock taken
+// through the file itself refuses an import that names it through a
+// symlink, so a lock kept beside the link would not pass.
+func TestImportsThroughADatabaseSymlinkRefuseALockTakenOnTheRealFile(t *testing.T) {
+	ctx := context.Background()
+	dir, realDir := t.TempDir(), t.TempDir()
+	realDB, dbPath := filepath.Join(realDir, "telecine.db"), filepath.Join(dir, "telecine.db")
+	st, err := store.Open(ctx, realDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	if err := os.Symlink(realDB, dbPath); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockServingDatabase(realDB)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("platform does not support the database serving lock")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+
+	for _, importer := range []struct{ command, sourceFlag string }{
+		{"import-radarr", "--db"}, {"import-sonarr", "--from-db"},
+	} {
+		t.Run(importer.command, func(t *testing.T) {
+			var stderr strings.Builder
+			args := []string{importer.command, importer.sourceFlag, filepath.Join(dir, "unused.db"), "--data-dir", dir, "--preserve-api-key"}
+			code := run(ctx, args, io.Discard, &stderr, func(string) (string, bool) { return "", false })
+			if code != 1 || !strings.Contains(stderr.String(), "acquire serving lock") {
+				t.Fatalf("exit %d: %s, want the serving lock refusal", code, stderr.String())
+			}
+		})
+	}
+}

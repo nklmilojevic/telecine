@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
@@ -246,7 +247,7 @@ func writeFileAtomic(dst string, data []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmp) //nolint:forbidigo // its own temp file in the watch folder
+			_ = os.Remove(tmp) //nolint:forbidigo // its own temp file in the drop folder (Folder)
 		}
 	}()
 
@@ -261,7 +262,7 @@ func writeFileAtomic(dst string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil { //nolint:forbidigo // publishes its own temp file in the watch folder
+	if err := os.Rename(tmp, dst); err != nil { //nolint:forbidigo // publishes its own temp file in the drop folder (Folder)
 		return err
 	}
 	cleanup = false
@@ -333,23 +334,33 @@ func (c *blackholeClient) scanWatchDir(dir, category string) ([]DownloadItem, er
 
 		fullPath := filepath.Join(dir, name)
 		info, infoErr := entry.Info()
-		if infoErr != nil {
+		if errors.Is(infoErr, fs.ErrNotExist) {
+			// Gone since the folder was read.
 			continue
 		}
-		if entry.IsDir() && dirHasPartialMarker(fullPath) {
-			continue
-		}
-
-		size, sizeErr := computeEntrySize(fullPath, info)
-		if sizeErr != nil {
-			continue
+		// A folder a downloader is still writing to, or one that cannot be
+		// read through, as a delete that failed part-way leaves it, is
+		// listed as downloading, not left out: an item missing from the
+		// listing is one that is gone, which a removal or a poll may take
+		// as removed.
+		partial := infoErr != nil || entry.IsDir() && dirHasPartialMarker(fullPath)
+		var size int64
+		if infoErr == nil {
+			var sizeErr error
+			if size, sizeErr = computeEntrySize(fullPath, info); sizeErr != nil {
+				partial = true
+			}
 		}
 
 		title := name
 		if !entry.IsDir() {
 			title = strings.TrimSuffix(name, filepath.Ext(name))
 		}
-		modTime := info.ModTime().UTC()
+		var added *time.Time
+		if info != nil {
+			modTime := info.ModTime().UTC()
+			added = &modTime
+		}
 
 		entryRel := name
 		if category != "" {
@@ -366,17 +377,26 @@ func (c *blackholeClient) scanWatchDir(dir, category string) ([]DownloadItem, er
 			Status:       ItemStatusCompleted,
 			CanMoveFiles: !c.settings.ReadOnly,
 			CanBeRemoved: !c.settings.ReadOnly,
-			AddedAt:      &modTime,
+			AddedAt:      added,
 		})
+		if partial {
+			// How far a downloader is, the folder does not say: none of it
+			// counts as done.
+			it := &items[len(items)-1]
+			it.Status, it.CanMoveFiles, it.RemainingSize = ItemStatusDownloading, false, it.TotalSize
+		}
 	}
 
 	return items, nil
 }
 
 func isBlackholeIgnoredEntry(name string) bool {
-	if strings.HasPrefix(name, ".") {
-		return true
-	}
+	return strings.HasPrefix(name, ".") || hasPartialSuffix(name)
+}
+
+// hasPartialSuffix reports whether name is one a downloader gives a file
+// it is still writing.
+func hasPartialSuffix(name string) bool {
 	lower := strings.ToLower(name)
 	for _, suffix := range blackholePartialSuffixes {
 		if strings.HasSuffix(lower, suffix) {
@@ -392,12 +412,9 @@ func dirHasPartialMarker(dir string) bool {
 		if err != nil {
 			return err
 		}
-		lower := strings.ToLower(d.Name())
-		for _, suffix := range blackholePartialSuffixes {
-			if strings.HasSuffix(lower, suffix) {
-				found = true
-				return fs.SkipAll
-			}
+		if hasPartialSuffix(d.Name()) {
+			found = true
+			return fs.SkipAll
 		}
 		return nil
 	})
@@ -426,7 +443,7 @@ func computeEntrySize(path string, info fs.FileInfo) (int64, error) {
 	return total, err
 }
 
-func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, deleteData bool) error {
+func (c *blackholeClient) RemoveItem(ctx context.Context, downloadID string, deleteData bool) error {
 	if c.settings.ReadOnly {
 		return c.scrubber.wrap(ErrReadOnly, "cannot remove item from read-only blackhole client")
 	}
@@ -434,41 +451,31 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 		return nil
 	}
 
-	id := strings.TrimSpace(downloadID)
-	if id == "" {
-		return c.scrubber.wrap(ErrInvalidConfig, "downloadID must not be empty")
-	}
+	// Without library roots the removal still deletes only the tree it
+	// inspected.
+	return c.RemoveItemOutsideRoots(ctx, downloadID, nil)
+}
 
-	watch := strings.TrimSpace(c.settings.WatchFolder)
-	if watch == "" {
-		return c.scrubber.wrap(ErrInvalidConfig, "blackhole watch folder is not configured")
-	}
-	cleanWatch := filepath.Clean(watch)
-	if err := ensureDir(cleanWatch); err != nil {
-		return c.scrubber.wrap(ErrInvalidConfig, "blackhole watch folder %q: %s", cleanWatch, err.Error())
-	}
+// errTargetEscapes is a removal target outside the watch folder.
+var errTargetEscapes = errors.New("target path escapes blackhole watch folder")
 
-	resolvedWatch, err := filepath.EvalSymlinks(cleanWatch)
-	if err != nil {
-		return c.scrubber.wrapErr(ErrRequestFailed, "resolve blackhole watch folder", err)
-	}
-
+// removalTarget is the entry of the watch folder at resolvedWatch that
+// removing the item id deletes: a direct child named for id, or one in a
+// category folder. "" when there is none; an unreadable category folder
+// holds none.
+func removalTarget(resolvedWatch, id string) (string, error) {
 	entries, err := os.ReadDir(resolvedWatch)
 	if err != nil {
-		return c.scrubber.wrapErr(ErrRequestFailed, "read blackhole watch folder", err)
+		return "", err
 	}
-
 	for _, entry := range entries {
 		name := entry.Name()
 		if blackholeEntryID(name) == id || name == id {
 			target := filepath.Join(resolvedWatch, name)
 			if !isDirectChild(resolvedWatch, target) {
-				return c.scrubber.wrap(ErrInvalidConfig, "target path escapes blackhole watch folder")
+				return "", errTargetEscapes
 			}
-			if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own, not the library
-				return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
-			}
-			return nil
+			return target, nil
 		}
 		if !entry.IsDir() || isBlackholeIgnoredEntry(name) {
 			continue
@@ -488,17 +495,17 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 			}
 			target := filepath.Join(catDir, subName)
 			if !isDirectChild(catDir, target) {
-				return c.scrubber.wrap(ErrInvalidConfig, "target path escapes blackhole watch folder")
+				return "", errTargetEscapes
 			}
-			if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own, not the library
-				return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
-			}
-			return nil
+			return target, nil
 		}
 	}
-
-	return c.scrubber.wrap(ErrNotFound, "blackhole item %q not found", id)
+	return "", nil
 }
+
+// PostImportCategory is "": telling the client an import finished does
+// nothing.
+func (c *blackholeClient) PostImportCategory() string { return "" }
 
 func (c *blackholeClient) MarkItemAsImported(_ context.Context, _ string) error {
 	return nil
@@ -507,4 +514,55 @@ func (c *blackholeClient) MarkItemAsImported(_ context.Context, _ string) error 
 var (
 	_ Client              = (*blackholeClient)(nil)
 	_ MediaCategoryClient = (*blackholeClient)(nil)
+	_ GuardedRemover      = (*blackholeClient)(nil)
 )
+
+// targetReady reports whether the watch folder entry at target is a ready
+// item: one the listing shows completed. An entry it leaves out, or lists
+// as downloading because it is written to again or cannot be read through,
+// is not removed.
+func targetReady(target string) bool {
+	if isBlackholeIgnoredEntry(filepath.Base(target)) || dirHasPartialMarker(target) {
+		return false
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return false
+	}
+	_, err = computeEntrySize(target, info)
+	return err == nil
+}
+
+// CheckRemovalReady refuses, with ErrItemNotReady, removing the item
+// downloadID from a client that deletes its items' files itself while the
+// item is not ready: a blackhole's folder a downloader writes to again.
+// Checked before a removal records anything, so one refused records
+// nothing; RemoveItem checks again just before it deletes.
+func CheckRemovalReady(cfg domain.DownloadClientConfig, downloadID string) error {
+	if !RemovesFilesItself(cfg) {
+		return nil
+	}
+	s, ok := extractBlackholeSettings(cfg.Settings)
+	if !ok {
+		return fmt.Errorf("%w: invalid blackhole settings", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(s.WatchFolder) == "" {
+		return nil
+	}
+	watch, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(s.WatchFolder)))
+	if err != nil {
+		return fmt.Errorf("%w: resolve blackhole watch folder: %w", ErrRequestFailed, err)
+	}
+	target, err := removalTarget(watch, strings.TrimSpace(downloadID))
+	if err != nil {
+		return fmt.Errorf("%w: read blackhole watch folder: %w", ErrRequestFailed, err)
+	}
+	if target == "" {
+		// No such item: RemoveItem reports it not found.
+		return nil
+	}
+	if !targetReady(target) {
+		return fmt.Errorf("%w: blackhole item %q is being written to again", ErrItemNotReady, downloadID)
+	}
+	return nil
+}

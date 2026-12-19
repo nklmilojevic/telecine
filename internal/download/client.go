@@ -20,6 +20,9 @@ var (
 	ErrNotFound = errors.New("download item not found")
 	// ErrReadOnly indicates a mutating operation was attempted on a read-only download client.
 	ErrReadOnly = errors.New("download client is read-only")
+	// ErrItemNotReady indicates an item the client still has is not ready
+	// to remove: it is being written to again. It stays where it is.
+	ErrItemNotReady = errors.New("download item is not ready")
 	// ErrRequestFailed indicates an unexpected protocol, network, or remote API error.
 	ErrRequestFailed = errors.New("download client request failed")
 )
@@ -316,3 +319,45 @@ func extractBlackholeSettings(raw domain.DownloadClientSettings) (domain.Blackho
 		return domain.BlackholeSettings{}, false
 	}
 }
+
+// ImportMarker is a client that says what telling it an import finished
+// (MarkItemAsImported) does: it moves the item to PostImportCategory, out
+// of the categories Telecine lists. "" is a client for which telling it
+// does nothing.
+type ImportMarker interface {
+	PostImportCategory() string
+}
+
+// ErrNothingRemoved marks a removal that failed before deleting anything
+// of the item, whatever else the error says: a removal that fails without
+// it may have deleted part of the item.
+var ErrNothingRemoved = errors.New("nothing of the item was removed")
+
+// nothingRemoved is err, marked ErrNothingRemoved, with err's message.
+type nothingRemoved struct{ err error }
+
+func (e nothingRemoved) Error() string   { return e.err.Error() }
+func (e nothingRemoved) Unwrap() []error { return []error{ErrNothingRemoved, e.err} }
+
+// NothingRemoved marks err as a removal that deleted nothing.
+func NothingRemoved(err error) error {
+	if err == nil || errors.Is(err, ErrNothingRemoved) {
+		return err
+	}
+	return nothingRemoved{err}
+}
+
+// RemovalRefused reports a removal the client refused for an item it
+// keeps: a blackhole watching the library, or an item not ready to remove.
+// The item stays; the user resolves it there or asks again later.
+func RemovalRefused(err error) bool {
+	return errors.Is(err, ErrWatchFolderInLibrary) || errors.Is(err, ErrItemNotReady)
+}
+
+var (
+	_ ImportMarker = (*qBittorrentClient)(nil)
+	_ ImportMarker = (*transmissionClient)(nil)
+	_ ImportMarker = (*blackholeClient)(nil)
+	_ ImportMarker = (*nzbgetClient)(nil)
+	_ ImportMarker = (*sabnzbdClient)(nil)
+)

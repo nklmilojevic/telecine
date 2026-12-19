@@ -60,6 +60,21 @@ func verifyCopyAccess(src, dst metaFile) error {
 	return nil
 }
 
+// takeGroup gives f the group of src, as an owner may give its file any
+// group it is in, and reports whether f has it.
+func takeGroup(f File, src fs.FileInfo) bool {
+	d, ok := f.(metaFile)
+	st, sok := src.Sys().(*syscall.Stat_t)
+	if !ok || !sok || st == nil {
+		return false
+	}
+	if err := unix.Fchown(int(d.Fd()), -1, int(st.Gid)); err != nil {
+		return false
+	}
+	info, err := d.Stat()
+	return err == nil && sameGroup(src, info)
+}
+
 // carryMeta gives dst, a copy of src, src's owner and group and extended
 // attributes where the service may set them; verifyCopyAccess tells
 // whether it could.
@@ -88,7 +103,7 @@ func listXattrs(f metaFile) ([]string, error) {
 		if err != nil || size == 0 {
 			return nil, err
 		}
-		buf := make([]byte, size)
+		buf := make([]byte, max(size, 1))
 		n, err := unix.Flistxattr(int(f.Fd()), buf)
 		if errors.Is(err, unix.ERANGE) {
 			continue
@@ -107,13 +122,22 @@ func listXattrs(f metaFile) ([]string, error) {
 }
 
 func getXattr(f metaFile, name string) ([]byte, error) {
+	return readXattr(func(buf []byte) (int, error) { return unix.Fgetxattr(int(f.Fd()), name, buf) })
+}
+
+// readXattr reads a value with get, which follows getxattr: an empty
+// buffer asks for the value's size, and a buffer too small for the value
+// fails with ERANGE.
+func readXattr(get func(buf []byte) (int, error)) ([]byte, error) {
 	for {
-		size, err := unix.Fgetxattr(int(f.Fd()), name, nil)
+		size, err := get(nil)
 		if err != nil {
 			return nil, err
 		}
-		buf := make([]byte, size)
-		n, err := unix.Fgetxattr(int(f.Fd()), name, buf)
+		// An empty buffer would make the read a size probe too, which
+		// returns the size of a value grown since without ERANGE.
+		buf := make([]byte, max(size, 1))
+		n, err := get(buf)
 		if errors.Is(err, unix.ERANGE) {
 			continue
 		}

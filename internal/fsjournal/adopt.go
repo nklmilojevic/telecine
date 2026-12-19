@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"sort"
 
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -19,8 +20,9 @@ type LegacyOp struct {
 	// Kind is KindRetire, KindRemoveSource, KindRemove or KindRemoveDir.
 	Kind Kind
 	Src  string
-	// Dst is the keeper; empty for KindRemove. A refused KindRemoveDir
-	// names the folder the media's catalog row named when it was refused.
+	// Dst is the keeper for KindRetire and KindRemoveSource. KindRemove
+	// leaves it empty. KindRemoveDir also leaves it empty unless Refuse is set
+	// and the legacy move records the folder named by the catalog.
 	Dst string
 	// Hold is where that code parked the file before removing it. Empty
 	// picks the journal's own hold.
@@ -207,20 +209,106 @@ type LeftFile struct {
 // ImportedSources lists the sources committed groups of media placed, oldest
 // first.
 func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]ImportedSource, error) {
+	return committedSources(ctx, q, media, false)
+}
+
+// RemovedSources lists the finished source removals of committed groups of
+// media that placed nothing, oldest first: those startup adopted from
+// cleanup recorded before the journal, and moves that adopted a hard link
+// staged by hand. Each names the download file, the catalogued keeper it
+// was verified against, the keepers later groups retired that one in
+// favour of, and the files its group recorded leaving.
+func RemovedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]ImportedSource, error) {
+	return committedSources(ctx, q, media, true)
+}
+
+// committedSources lists the placements of committed groups of media, or
+// with removals set the source removals of groups that placed nothing,
+// each followed through the retirements that finished after it.
+func committedSources(ctx context.Context, q *sqlc.Queries, media Media, removals bool) ([]ImportedSource, error) {
 	rows, err := q.ListCommittedFileOpsForMedia(ctx, sqlc.ListCommittedFileOpsForMediaParams{MediaType: string(media.Type), MediaID: media.ID})
 	if err != nil {
 		return nil, err
 	}
 	slices.SortFunc(rows, func(a, b sqlc.FileOp) int { return cmp.Compare(a.ID, b.ID) })
+	// The files each group left: read for the whole media when listing
+	// placements, and per group for removals, whose groups placed nothing.
+	left := make(map[string][]LeftFile)
+	if !removals {
+		leftovers, err := q.ListFileOpLeftoversForMedia(ctx, sqlc.ListFileOpLeftoversForMediaParams{MediaType: string(media.Type), MediaID: media.ID})
+		if err != nil {
+			return nil, fmt.Errorf("list files the groups of %s left: %w", media, err)
+		}
+		for _, l := range leftovers {
+			id, err := decodeIdentity(l.Identity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("file %q group %s left", l.Path, l.GroupID), err)
+			}
+			left[l.GroupID] = append(left[l.GroupID], LeftFile{Path: l.Path, ID: id})
+		}
+	}
+	leftOf := func(group string) ([]LeftFile, error) {
+		if files, ok := left[group]; ok || !removals {
+			return files, nil
+		}
+		rows, err := q.ListFileOpLeftovers(ctx, group)
+		if err != nil {
+			return nil, fmt.Errorf("list files group %s left: %w", group, err)
+		}
+		files := []LeftFile{}
+		for _, l := range rows {
+			id, err := decodeIdentity(l.Identity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("file %q group %s left", l.Path, group), err)
+			}
+			files = append(files, LeftFile{Path: filepath.Clean(l.Path), ID: id})
+		}
+		left[group] = files
+		return files, nil
+	}
 	removed := make(map[[2]string]bool)
-	for _, row := range rows {
-		if Kind(row.Kind) == KindRemoveSource && row.Status == string(statusDone) {
+	placing := make(map[string]bool)
+	// retirements indexes each finished retire by the stat of the file it
+	// retired, in journal order.
+	type retirement struct {
+		at     int
+		group  string
+		keeper Identity
+	}
+	retirements := make(map[statKey][]retirement)
+	for i, row := range rows {
+		if Kind(row.Kind) == KindPlace {
+			placing[row.GroupID] = true
+		}
+		if row.Status != string(statusDone) {
+			continue
+		}
+		switch Kind(row.Kind) {
+		case KindRemoveSource:
 			removed[[2]string{row.GroupID, row.Src}] = true
+		case KindRetire:
+			retired, err := decodeIdentity(row.SrcIdentity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
+			}
+			if retired.SysID == "" {
+				continue
+			}
+			keeper, err := decodeIdentity(row.DstIdentity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
+			}
+			k := retired.statKey()
+			retirements[k] = append(retirements[k], retirement{at: i, group: row.GroupID, keeper: keeper})
 		}
 	}
 	var out []ImportedSource
 	for i, row := range rows {
-		if Kind(row.Kind) != KindPlace {
+		if removals {
+			if Kind(row.Kind) != KindRemoveSource || row.Status != string(statusDone) || placing[row.GroupID] {
+				continue
+			}
+		} else if Kind(row.Kind) != KindPlace {
 			continue
 		}
 		srcID, err := decodeIdentity(row.SrcIdentity)
@@ -232,38 +320,32 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
 		}
 		src := ImportedSource{Src: row.Src, Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: removed[[2]string{row.GroupID, row.Src}]}
-		left, err := q.ListFileOpLeftovers(ctx, row.GroupID)
+		files, err := leftOf(row.GroupID)
 		if err != nil {
-			return nil, fmt.Errorf("list files group %s left: %w", row.GroupID, err)
+			return nil, err
 		}
-		for _, l := range left {
-			id, err := decodeIdentity(l.Identity)
-			if err != nil {
-				return nil, errors.Join(fmt.Errorf("file %q group %s left", l.Path, row.GroupID), err)
-			}
-			src.Left = append(src.Left, LeftFile{Path: l.Path, ID: id})
+		src.Left = slices.Clone(files)
+		if removals {
+			src.Src = filepath.Clean(src.Src)
 		}
-		// Follow the placed file through every later retire that finished,
+		// Follow the kept file through every later retire that finished,
 		// by identity: a rename in between keeps the inode, size and mtime
 		// but not the path, and another file may have taken the path since.
-		cur, group := dstID, row.GroupID
-		for _, later := range rows[i+1:] {
-			if Kind(later.Kind) != KindRetire || later.Status != string(statusDone) || later.GroupID == group {
-				continue
+		cur, group, at := dstID, row.GroupID, i
+		for cur.SysID != "" {
+			// A bucket is in journal order: seek past the rows at or before
+			// the cursor, then past the rest of the cursor's own group.
+			bucket := retirements[cur.statKey()]
+			next := sort.Search(len(bucket), func(k int) bool { return bucket[k].at > at })
+			for next < len(bucket) && bucket[next].group == group {
+				next++
 			}
-			retired, err := decodeIdentity(later.SrcIdentity)
-			if err != nil {
-				return nil, errors.Join(fmt.Errorf("op %d", later.ID), err)
+			if next == len(bucket) {
+				break
 			}
-			if !retired.sameStatAs(cur) {
-				continue
-			}
-			keeper, err := decodeIdentity(later.DstIdentity)
-			if err != nil {
-				return nil, errors.Join(fmt.Errorf("op %d", later.ID), err)
-			}
-			src.Successors = append(src.Successors, keeper)
-			cur, group = keeper, later.GroupID
+			r := bucket[next]
+			src.Successors = append(src.Successors, r.keeper)
+			cur, group, at = r.keeper, r.group, r.at
 		}
 		out = append(out, src)
 	}
@@ -284,10 +366,15 @@ func (id Identity) HoldsContent(ctx context.Context, path string, info fs.FileIn
 	return id.sameContent(ctx, &rootedFS{fs: OS{}, roots: roots}, path, info)
 }
 
-// sameStatAs reports whether id and other pin the same inode with the same
-// size and mtime, ignoring digests.
-func (id Identity) sameStatAs(other Identity) bool {
-	return id.SysID != "" && id.SysID == other.SysID && id.Size == other.Size && id.ModTimeUnix == other.ModTimeUnix
+// statKey is the inode, size and mtime of an identity, ignoring its digest.
+type statKey struct {
+	sysID string
+	size  int64
+	mtime int64
+}
+
+func (id Identity) statKey() statKey {
+	return statKey{sysID: id.SysID, size: id.Size, mtime: id.ModTimeUnix}
 }
 
 // JobPlace is a placement a committed group of a download job made.

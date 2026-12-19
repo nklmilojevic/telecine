@@ -44,6 +44,25 @@ type root struct {
 // ".." cannot be resolved is never used, and is returned in the error so the
 // user is told.
 func resolveRoots(paths []string) ([]root, error) {
+	return resolveRootsWith(paths, resolveHostRoot)
+}
+
+// resolveHostRoot resolves a root of the host's filesystem: abs with its
+// ".." steps taken as the kernel takes them, and where that leads.
+func resolveHostRoot(abs string) (clean, real string, err error) {
+	clean, ok := resolveParentSteps(abs)
+	if !ok {
+		// Cleaning would resolve ".." lexically, not through symlinks,
+		// and name a directory that was not configured.
+		return "", "", errors.New(`contains ".."`)
+	}
+	return clean, resolveNearest(clean), nil
+}
+
+// resolveRootsWith is resolveRoots with resolve taking each absolute root
+// path, ".." steps included, in the namespace of the filesystem that
+// serves it, to the path it names and the directory that leads to.
+func resolveRootsWith(paths []string, resolve func(abs string) (clean, real string, err error)) ([]root, error) {
 	var roots []root
 	var errs []error
 	for _, p := range paths {
@@ -59,14 +78,12 @@ func resolveRoots(paths []string) ([]root, error) {
 			}
 			abs = wd + string(filepath.Separator) + p
 		}
-		clean, ok := resolveParentSteps(abs)
-		if !ok {
-			// Cleaning would resolve ".." lexically, not through symlinks,
-			// and name a directory that was not configured.
-			errs = append(errs, fmt.Errorf("root %q contains \"..\"; not used", p))
+		clean, real, err := resolve(abs)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("root %q %w; not used", p, err))
 			continue
 		}
-		r := root{path: clean, real: resolveNearest(clean)}
+		r := root{path: clean, real: real}
 		roots = append(roots, r)
 	}
 	sortRoots(roots)
@@ -135,20 +152,26 @@ func under(path, dir string) (string, bool) {
 	return rest, ok
 }
 
-// locate finds the root that contains path. It returns the root's resolved
-// path, the prefix of path that names the root, and path relative to it.
+// locate finds the root that contains path: the one whose configured or
+// resolved spelling is the longest prefix of path, the first such root on
+// a tie. It returns the root's resolved path, the prefix of path that
+// names the root, and path relative to it.
 func locate(roots []root, path string) (real, base, rel string, err error) {
 	path = filepath.Clean(path)
+	found := false
 	if filepath.IsAbs(path) {
 		for _, r := range roots {
-			for _, base := range []string{r.path, r.real} {
-				if rel, ok := under(path, base); ok {
-					return r.real, base, rel, nil
+			for _, b := range []string{r.path, r.real} {
+				if rest, ok := under(path, b); ok && (!found || len(b) > len(base)) {
+					real, base, rel, found = r.real, b, rest, true
 				}
 			}
 		}
 	}
-	return "", "", "", refuse("%q: %w", path, ErrOutsideRoots)
+	if !found {
+		return "", "", "", refuse("%q: %w", path, ErrOutsideRoots)
+	}
+	return real, base, rel, nil
 }
 
 // rootedFS confines every call to the configured roots: each path is opened
@@ -265,6 +288,28 @@ func (r *rootedFS) RenameNoReplace(oldpath, newpath string) error {
 func (r *rootedFS) Rename(oldpath, newpath string) error {
 	return r.between(oldpath, newpath, func(fd Dir, fname string, td Dir, tname string) error {
 		return fd.Rename(fname, td, tname)
+	})
+}
+
+// renameCase renames an entry to another spelling of its name through
+// one handle of their shared directory, which also checks that both
+// spellings still name one entry before any replacing rename.
+func (r *rootedFS) renameCase(from, to string) error {
+	if filepath.Dir(from) != filepath.Dir(to) {
+		return fmt.Errorf("%q and %q are not in one directory", from, to)
+	}
+	return r.at(from, func(d Dir, fname string) error {
+		tname := filepath.Base(to)
+		err := d.RenameNoReplace(fname, d, tname)
+		if !errors.Is(err, fs.ErrExist) && !errors.Is(err, errors.ErrUnsupported) {
+			return err
+		}
+		a, aerr := d.Lstat(fname)
+		b, berr := d.Lstat(tname)
+		if aerr != nil || berr != nil || r.SysID(a) == "" || r.SysID(a) != r.SysID(b) {
+			return err
+		}
+		return d.Rename(fname, d, tname)
 	})
 }
 

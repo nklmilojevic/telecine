@@ -22,7 +22,8 @@ func TestPreserveMetaCopiesModeAndModificationTime(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
 	src := e.write("downloads/movie.mkv", "release")
-	if err := os.Chmod(src, 0o600); err != nil {
+	// A mode no umask gives a new file, so the preserved one is told apart.
+	if err := os.Chmod(src, 0o500); err != nil {
 		t.Fatal(err)
 	}
 	mtime := time.Date(2020, 5, 17, 10, 30, 0, 123456789, time.UTC)
@@ -47,14 +48,25 @@ func TestPreserveMetaCopiesModeAndModificationTime(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		want = time.Unix(0, (mtime.UnixNano()+999)/1000*1000).UTC()
 	}
-	if info.Mode().Perm() != 0o600 || !info.ModTime().Equal(want) {
-		t.Fatalf("preserved copy has mode %v mtime %v, want 0600 %v", info.Mode().Perm(), info.ModTime(), want)
+	if info.Mode().Perm() != 0o500 || !info.ModTime().Equal(want) {
+		t.Fatalf("preserved copy has mode %v mtime %v, want 0500 %v", info.Mode().Perm(), info.ModTime(), want)
+	}
+	// A plain copy gets what any new file gets under the running umask.
+	control := e.path("library/Movie/control")
+	f, err := os.OpenFile(control, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	fresh, err := os.Stat(control)
+	if err != nil {
+		t.Fatal(err)
 	}
 	info, err = os.Stat(plain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o644 || info.ModTime().Equal(mtime) || info.ModTime().Equal(want) {
+	if info.Mode().Perm() != fresh.Mode().Perm() || info.ModTime().Equal(mtime) || info.ModTime().Equal(want) {
 		t.Fatalf("plain copy kept the source's metadata: mode %v, mtime %v", info.Mode().Perm(), info.ModTime())
 	}
 }
@@ -72,12 +84,6 @@ func (c *readCounter) OpenDir(root, rel string) (fsjournal.Dir, error) {
 		return nil, err
 	}
 	return &countingDir{Dir: d, c: c}, nil
-}
-
-func (c *readCounter) bytes(path string) int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.read[path]
 }
 
 type countingDir struct {
@@ -163,6 +169,11 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 		// published; the keeper is read at Finish when it is not the
 		// removed file's inode.
 		tmp = "staged temp"
+		// hold stands for where a removal holds the file it removes. A
+		// source pinned by stat whose keeper is a copy is read there in
+		// full before it is unlinked, as the only check its bytes are the
+		// ones copied.
+		hold = "hold"
 	)
 	content := strings.Repeat("x", 4096)
 	for _, tc := range []struct {
@@ -187,7 +198,7 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 				g.Place(dl, lib, fsjournal.PlaceLink)
 				g.RemoveSource(dl, lib)
 			},
-			reads: map[string]int64{dl: 1, lib: 1, tmp: 1},
+			reads: map[string]int64{dl: 1, lib: 1, tmp: 1, hold: 1},
 		},
 		{
 			name: "hardlink upgrade",
@@ -237,16 +248,34 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 			if err != nil || len(report.Problems) != 0 {
 				t.Fatalf("finish: %v %+v", err, report.Problems)
 			}
+			want := make(map[string]int64)
 			for path, times := range tc.reads {
 				size := int64(len(content))
 				if path == old {
 					size += 4
 				}
-				if path == tmp {
+				switch path {
+				case tmp:
 					path = fsjournal.OpTempPath(lib, opOfKind(t, st, "place").ID)
+				case hold:
+					for _, op := range fileOps(t, st) {
+						if op.HoldPath != "" {
+							path = op.HoldPath
+						}
+					}
 				}
-				if got := c.bytes(path); got != times*size {
-					t.Errorf("%s read %d bytes, want %d full reads (%d bytes)", path, got, times, times*size)
+				want[path] = times * size
+			}
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			for path, got := range c.read {
+				if got != want[path] {
+					t.Errorf("%s read %d bytes, want %d", path, got, want[path])
+				}
+			}
+			for path, n := range want {
+				if c.read[path] != n {
+					t.Errorf("%s read %d bytes, want %d", path, c.read[path], n)
 				}
 			}
 		})
@@ -483,11 +512,59 @@ func TestMakeDirRefusesAModeTheOwnerCannotReadWriteAndSearch(t *testing.T) {
 	}
 }
 
+func TestMakeDirAcceptsASetgidBitTheKernelDeclines(t *testing.T) {
+	// macOS gives a new directory its parent's group, so one in the system
+	// temp directory belongs to wheel; Linux likewise below a setgid parent.
+	// A caller outside that group keeps no setgid bit, and chmod still
+	// succeeds.
+	tmp, err := os.MkdirTemp("/private/tmp", "telecine-setgid-")
+	if err != nil {
+		t.Skipf("no /private/tmp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(tmp, "probe")
+	if err := os.Mkdir(probe, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(probe, 0o750|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(probe); err != nil || info.Mode()&os.ModeSetgid != 0 {
+		t.Skipf("the kernel kept the setgid bit here (%v)", err)
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(tmp))
+	made := filepath.Join(tmp, "Movie")
+	g := beginWith(e, j)
+	g.MakeDir(made, fsjournal.DirMode(0o750|os.ModeSetgid))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatalf("apply = %v, want the directory made without the declined setgid bit", err)
+	}
+	info, err := os.Lstat(made)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode() & (os.ModePerm | os.ModeSetgid); got != 0o750 {
+		t.Fatalf("mode = %s, want %s", got, os.FileMode(0o750))
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAdoptedDirectoryRemovalsRemoveOnlyEmptyDirectories(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
 	empty, full := e.path("library/.telecine-moving-a"), e.path("library/.telecine-moving-b")
-	for _, d := range []string{empty, full} {
+	replaced := e.path("library/.telecine-moving-c")
+	for _, d := range []string{empty, full, replaced} {
 		if err := os.Mkdir(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
@@ -503,7 +580,15 @@ func TestAdoptedDirectoryRemovalsRemoveOnlyEmptyDirectories(t *testing.T) {
 	if _, err := e.j.Adopt(ctx, fsjournal.Movie(movieID), nil, []fsjournal.LegacyOp{
 		{Kind: fsjournal.KindRemoveDir, Src: empty, SrcID: idOf(empty)},
 		{Kind: fsjournal.KindRemoveDir, Src: full, SrcID: idOf(full)},
+		{Kind: fsjournal.KindRemoveDir, Src: replaced, SrcID: idOf(replaced)},
 	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Another empty directory now stands where the adopted one was.
+	if err := os.Rename(replaced, replaced+"-aside"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(replaced, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	e.lock.Unlock()
@@ -511,11 +596,14 @@ func TestAdoptedDirectoryRemovalsRemoveOnlyEmptyDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Problems) != 1 || r.Problems[0].Path != full {
-		t.Fatalf("problems = %+v, want the full directory kept", r.Problems)
+	if !problemsAt(r, full, replaced) {
+		t.Fatalf("problems = %+v, want the full and the replaced directory kept", r.Problems)
 	}
 	assertMissing(t, empty)
 	assertContent(t, left, "left")
+	if info, err := os.Lstat(replaced); err != nil || !info.IsDir() {
+		t.Fatalf("replacement directory = %v, %v", info, err)
+	}
 }
 
 func TestMakeDirModeSurvivesACrashOnceApplied(t *testing.T) {

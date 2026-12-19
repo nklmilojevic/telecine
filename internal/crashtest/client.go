@@ -34,6 +34,37 @@ type FakeClient struct {
 	hideGeneration bool
 	// unreachable makes every listing fail, as a client that is down does.
 	unreachable bool
+	// listed, when set, runs after each listing, outside the lock: a test
+	// changes the world between a listing and what follows it.
+	listed func()
+	// removing, when set, runs as RemoveItem is called, outside the lock:
+	// a test acts while the service is removing an item.
+	removing func()
+	// refuseRemoval, when set, is what the next RemoveItemOutsideRoots
+	// returns, once, deleting nothing: a refusal raised by the delete
+	// itself, after the service's own checks passed.
+	refuseRemoval error
+}
+
+// setRefuseRemoval makes the next RemoveItemOutsideRoots refuse with err.
+func (c *FakeClient) setRefuseRemoval(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refuseRemoval = err
+}
+
+// setListed replaces the hook every listing runs.
+func (c *FakeClient) setListed(f func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listed = f
+}
+
+// setRemoving replaces the hook every RemoveItem call runs first.
+func (c *FakeClient) setRemoving(f func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removing = f
 }
 
 // ErrUnreachable is what an unreachable FakeClient returns.
@@ -95,8 +126,8 @@ func (c *FakeClient) Add(context.Context, download.AddRequest) (string, error) {
 
 func (c *FakeClient) GetItems(context.Context) ([]download.DownloadItem, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.unreachable {
+		c.mu.Unlock()
 		return nil, ErrUnreachable
 	}
 	items := append([]download.DownloadItem(nil), c.items...)
@@ -105,10 +136,21 @@ func (c *FakeClient) GetItems(context.Context) ([]download.DownloadItem, error) 
 			items[i].AddedAt = nil
 		}
 	}
+	listed := c.listed
+	c.mu.Unlock()
+	if listed != nil {
+		listed()
+	}
 	return items, nil
 }
 
 func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData bool) error {
+	c.mu.Lock()
+	removing := c.removing
+	c.mu.Unlock()
+	if removing != nil {
+		removing()
+	}
 	c.mu.Lock()
 	beforeRemove, afterRemove := c.beforeRemove, c.afterRemove
 	var matched []download.DownloadItem
@@ -153,6 +195,22 @@ func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData
 		}
 	}
 	return nil
+}
+
+// RemoveItemOutsideRoots checks the item against roots as a blackhole does,
+// then removes it: the fake's files are its own fixture's.
+func (c *FakeClient) RemoveItemOutsideRoots(ctx context.Context, downloadID string, roots []string) error {
+	c.mu.Lock()
+	refuse := c.refuseRemoval
+	c.refuseRemoval = nil
+	c.mu.Unlock()
+	if refuse != nil {
+		return refuse
+	}
+	if err := download.CheckRemovalOutsideRoots(c.cfg, downloadID, roots); err != nil {
+		return err
+	}
+	return c.RemoveItem(ctx, downloadID, true)
 }
 
 func (c *FakeClient) MarkItemAsImported(context.Context, string) error { return nil }

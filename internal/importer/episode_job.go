@@ -43,6 +43,13 @@ type episodeImportPlan struct {
 	// episode file there: imported without a placement, so they count for
 	// the import but prove nothing about removing the download.
 	Present map[string]int64 `json:"present,omitempty"`
+	// Samples are the videos the import's scan skipped as samples, each
+	// with the stat identity (inode, size, modification time) of the file
+	// the scan classified: only a video recorded here, still that file, is
+	// left behind by design. A video in the download the import
+	// neither imported nor recorded keeps it, however it would be judged
+	// now.
+	Samples map[string]fileIdentity `json:"samples,omitempty"`
 	// Receipts are videos the job's import committed without a placement,
 	// by source: a video the library already held as a hard link of the
 	// source, and the videos an import recorded before download jobs
@@ -307,6 +314,15 @@ func (imp *Importer) recordEpisodePlan(ctx context.Context, jobID int64, plan ep
 			// anything of the retry commits.
 			next.Unplaced = slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(next.Unplaced), plan.Unplaced...))))
 			next.Unmatched = slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(next.Unmatched), plan.Unmatched...))))
+			// A sample a retry's scan skipped is recorded as that scan saw
+			// it.
+			if len(plan.Samples) > 0 {
+				next.Samples = maps.Clone(next.Samples)
+				if next.Samples == nil {
+					next.Samples = make(map[string]fileIdentity, len(plan.Samples))
+				}
+				maps.Copy(next.Samples, plan.Samples)
+			}
 		}
 		return writeEpisodePlan(ctx, q, cur, next, now)
 	})
@@ -469,8 +485,30 @@ func (imp *Importer) SettleSeries(ctx context.Context, lock *fsjournal.MediaLock
 	if len(allowedDirs) == 0 {
 		allowedDirs = imp.cfg.AllowedDownloadDirs
 	}
-	_, err = imp.journal(roots, allowedDirs).Settle(ctx, lock)
-	return err
+	if settled, err := imp.journal(roots, allowedDirs).Settle(ctx, lock); err != nil {
+		return settleFailed(settled, err)
+	}
+	return nil
+}
+
+// SettleMovie finishes the movie's unfinished file journal groups, as an
+// import of it does first. The caller holds the movie's lock; allowedDirs are
+// the download directories the groups may change files in.
+func (imp *Importer) SettleMovie(ctx context.Context, lock *fsjournal.MediaLock, allowedDirs []string) error {
+	if lock.Media().Type != fsjournal.MediaMovie {
+		return fmt.Errorf("settle movie under the lock of %s", lock.Media())
+	}
+	roots, err := imp.effectiveRootFolders(ctx)
+	if err != nil {
+		return err
+	}
+	if len(allowedDirs) == 0 {
+		allowedDirs = imp.cfg.AllowedDownloadDirs
+	}
+	if settled, err := imp.journal(roots, allowedDirs).Settle(ctx, lock); err != nil {
+		return settleFailed(settled, err)
+	}
+	return nil
 }
 
 // ErrEpisodeDownloadUnproven means nothing proves a TV download's import as
@@ -494,6 +532,12 @@ type EpisodeRemoval struct {
 	Source string
 	// ClientTitle is the title the client reports now.
 	ClientTitle string
+	// ForMark proves the import whole for telling the client it finished,
+	// not for deleting the download: the plan's episodes may be named by
+	// the release title or its files, not only by a grab, and a plan with
+	// no inventory (an external download's) is not checked for videos
+	// added or changed since. Everything else is proven as for a removal.
+	ForMark bool
 }
 
 // ProveEpisodeDownload proves, for a caller holding the series' lock, that
@@ -503,7 +547,7 @@ type EpisodeRemoval struct {
 // import recorded before jobs), still catalogued, linked and unchanged; no
 // file operation of the series is unfinished and nothing refused is left
 // in the download; no video it matched to no episode and no subtitle it
-// could not install is still there; the
+// could not install is still there, unless a retry imported it; the
 // client reports the imported folder; and every video left in it is one the
 // import saw. The caller then re-lists the client and removes the item
 // while still holding the lock.
@@ -517,7 +561,9 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		return err
 	}
 	plan := e.plan
-	if !plan.Targets.provesWholeDownload() || len(plan.EpisodeIDs) == 0 || len(plan.Inventory) == 0 ||
+	targeted := plan.Targets.provesWholeDownload() ||
+		r.ForMark && (plan.Targets == episodeTargetsRelease || plan.Targets == episodeTargetsInferred)
+	if !targeted || len(plan.EpisodeIDs) == 0 || len(plan.Inventory) == 0 && !r.ForMark ||
 		plan.ClientTitle == "" || plan.ClientTitle != strings.TrimSpace(r.ClientTitle) {
 		return ErrEpisodeDownloadUnproven
 	}
@@ -600,17 +646,18 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		return err
 	}
 	for _, path := range plan.Unplaced {
-		if _, err := os.Lstat(path); err == nil {
-			return fmt.Errorf("%q matched an episode but could not be installed beside it; move it out of the download to release the download", path)
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
 			return err
 		}
-	}
-	for _, path := range plan.Unmatched {
-		if _, err := os.Lstat(path); err == nil {
-			return fmt.Errorf("%q matched no episode and was not imported; move it out of the download to release the download", path)
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		// A retry may have installed it after all.
+		p, placed := latest[filepath.Clean(path)]
+		if ok, err := installedByJob(ctx, p, r.SeriesDir, filepath.Clean(path), info); err != nil {
 			return err
+		} else if !placed || !ok {
+			return fmt.Errorf("%q matched an episode but could not be installed beside it; move it out of the download to release the download", path)
 		}
 	}
 	if pending, err := LegacySubtitleTransfersPending(ctx, imp.store, e.job.ClientID, e.job.DownloadID); err != nil {
@@ -636,9 +683,60 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	if err != nil {
 		return err
 	}
+	// The library file must be a name the client's removal leaves: one
+	// inside the download, as a series folder that is the download folder
+	// holds it, goes with the download. Only a download path still there
+	// is checked, so a download a move took entirely needs no root.
+	// The download's directories are listed once for the whole proof, and
+	// each library file is checked once.
+	var scope *downloadScope
+	survived := make(map[string]bool)
+	survives := func(path, dest string) error {
+		if survived[filepath.Clean(dest)] {
+			return nil
+		}
+		if scope == nil {
+			rootInfo, err := os.Stat(plan.SourceRoot)
+			if err != nil {
+				return fmt.Errorf("inspect download %q: %w", plan.SourceRoot, err)
+			}
+			scope = &downloadScope{source: plan.SourceRoot, info: rootInfo}
+		}
+		if outside, err := scope.leaves(dest); err != nil {
+			return fmt.Errorf("verify download video %q: %w", path, err)
+		} else if !outside {
+			return fmt.Errorf("%w: the library file %q of %q is inside the download", ErrEpisodeDownloadUnproven, dest, path)
+		}
+		survived[filepath.Clean(dest)] = true
+		return nil
+	}
+	for _, path := range plan.Unmatched {
+		path = filepath.Clean(path)
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		// A retry may have matched it, and its import is proven above; what
+		// is there now must still be that video, whose bytes are checked
+		// below, not a directory or another file in its place.
+		binding, matched := proven[path]
+		if _, video := current[path]; !matched || !video {
+			return fmt.Errorf("%q matched no episode and was not imported; move it out of the download to release the download", path)
+		}
+		if err := survives(path, binding.Destination); err != nil {
+			return err
+		}
+	}
 	standing, err := e.standingImports(ctx, q)
 	if err != nil {
 		return err
+	}
+	if r.ForMark && len(plan.Inventory) == 0 {
+		// An external download's plan records no inventory, so the
+		// download is checked as it is now: every video in it is one this
+		// job imported, still the library copy its import proved.
+		return provenAsItIs(ctx, r.SeriesDir, plan, current, proven, standing, survives)
 	}
 	for path, info := range current {
 		// Recorded videos may be gone after a move; any other video, or
@@ -673,7 +771,10 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		} else {
 			return fmt.Errorf("%w: %q was planned and has no import in the library", ErrEpisodeDownloadUnproven, path)
 		}
-		if same, err = sameVideo(ctx, r.SeriesDir, path, info, dest, installed); err != nil {
+		if err := survives(path, dest); err != nil {
+			return err
+		}
+		if same, err = sameVideo(ctx, r.SeriesDir, path, info, recorded.ContentHash, dest, installed); err != nil {
 			return fmt.Errorf("verify download video %q: %w", path, err)
 		}
 		if !same {
@@ -683,12 +784,96 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	return nil
 }
 
+// provenAsItIs proves, for a mark, a download whose plan recorded no
+// inventory: each video in it now (current) is a video the job imported,
+// proven by its placement or receipt (proven), or one the library already
+// held as this episode's file (standing, for a video planned as present),
+// and is still that library copy, the same file or, for a copy, the same
+// bytes. A video nothing imported is passed over only when the import
+// recorded skipping it as a sample (plan.Samples) and it is still that
+// file; nothing is judged anew, so a setting changed since cannot change
+// the outcome. Any other video, one put at an imported video's or a
+// recorded sample's path since among them, refuses the mark.
+func provenAsItIs(ctx context.Context, seriesDir string, plan episodeImportPlan, current map[string]os.FileInfo,
+	proven map[string]episodeVideoBinding, standing map[string]standingImport, survives func(path, dest string) error) error {
+	for _, path := range slices.Sorted(maps.Keys(current)) {
+		info := current[path]
+		var dest string
+		var installed fileIdentity
+		if binding, ok := proven[path]; ok {
+			dest, installed = binding.Destination, binding.Identity
+		} else if s, ok := standing[path]; ok {
+			if _, present := plan.Present[path]; !present {
+				return fmt.Errorf("%w: %q was planned and has no import in the library", ErrEpisodeDownloadUnproven, path)
+			}
+			dest = s.dest
+		} else {
+			if recorded, ok := plan.Samples[path]; ok {
+				// Still the file the scan classified: the same inode, size
+				// and modification time, as the file journal pins it.
+				if recorded.SysID != "" && fsjournal.Identity(recorded).Describes(info) {
+					continue
+				}
+				return fmt.Errorf("%w: %q is not the sample the import skipped", ErrEpisodeDownloadUnproven, path)
+			}
+			return fmt.Errorf("%w: %q has no import of this download", ErrEpisodeDownloadUnproven, path)
+		}
+		if err := survives(path, dest); err != nil {
+			return err
+		}
+		// A link of the library file is proven without reading it; a copy
+		// by the bytes it holds now.
+		same, err := sameVideo(ctx, seriesDir, path, info, "", dest, installed)
+		if err == nil && !same && strings.HasPrefix(installed.ContentHash, fileIdentityFullHashPrefix) {
+			// Read only when the library copy's bytes are known to compare
+			// with: otherwise no read could prove it, and none is made.
+			var now fileIdentity
+			if now, err = captureFileIdentityFromSnapshot(ctx, path, info); err == nil {
+				same, err = sameVideo(ctx, seriesDir, path, info, now.ContentHash, dest, installed)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("verify download video %q: %w", path, err)
+		}
+		if !same {
+			return fmt.Errorf("%w: %q is not the file the library holds at %q", ErrEpisodeDownloadUnproven, path, dest)
+		}
+	}
+	return nil
+}
+
+// installedByJob reports whether the download file at path, described by
+// info, is what p, the job's latest committed placement of it, installed, and
+// the library still holds it there: the same file, or the same bytes.
+func installedByJob(ctx context.Context, p fsjournal.JobPlace, seriesDir, path string, info fs.FileInfo) (bool, error) {
+	if filepath.Clean(p.Src) != path {
+		return false, nil
+	}
+	dest, err := ensureContainedNonSymlinkLeaf(seriesDir, p.Dst)
+	if err != nil {
+		return false, nil //nolint:nilerr // a placement outside the series folder is no proof
+	}
+	dinfo, err := os.Lstat(dest)
+	if err != nil || !p.DstID.Describes(dinfo) {
+		return false, nil //nolint:nilerr // a library file gone or changed is no proof
+	}
+	if os.SameFile(info, dinfo) {
+		return true, nil
+	}
+	if ok, err := p.DstID.HoldsContent(ctx, dest, dinfo); err != nil || !ok {
+		return false, err
+	}
+	return p.DstID.HoldsContent(ctx, path, info)
+}
+
 // sameVideo reports whether the video at src in a download is the library's
 // copy at dest: the same regular file, or, when the library copy's recorded
 // identity carries a full digest, a file with that digest. The library copy
 // must be a regular file inside the series folder with no symlink at its
 // leaf: a link back into the download holds nothing once the download goes.
-func sameVideo(ctx context.Context, seriesDir, src string, srcInfo os.FileInfo, dest string, recorded fileIdentity) (bool, error) {
+// srcDigest is the digest src was just verified to hold as srcInfo
+// describes it, so src is not read again.
+func sameVideo(ctx context.Context, seriesDir, src string, srcInfo os.FileInfo, srcDigest, dest string, recorded fileIdentity) (bool, error) {
 	if srcInfo == nil || !srcInfo.Mode().IsRegular() {
 		return false, nil
 	}
@@ -706,9 +891,8 @@ func sameVideo(ctx context.Context, seriesDir, src string, srcInfo os.FileInfo, 
 	if !strings.HasPrefix(recorded.ContentHash, fileIdentityFullHashPrefix) {
 		return false, nil
 	}
-	sum, err := computeFileContentHash(ctx, src, srcInfo)
-	if err != nil {
-		return false, err
+	if srcDigest != recorded.ContentHash {
+		return false, nil
 	}
-	return sum == recorded.ContentHash, nil
+	return true, verifyFileSnapshot(src, srcInfo)
 }

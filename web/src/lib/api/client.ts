@@ -14,6 +14,14 @@ export class ApiError extends Error {
 	}
 }
 
+/**
+ * The body of a delete that removed the record but did not finish on disk
+ * (HTTP 202): message says which file was kept or is still being removed.
+ */
+export interface DeleteResult {
+	message?: string;
+}
+
 export function initApiKeyFromLocation(): string {
 	if (typeof window === 'undefined') return '';
 	const url = new URL(window.location.href);

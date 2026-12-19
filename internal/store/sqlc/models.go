@@ -88,6 +88,8 @@ type DownloadJob struct {
 	ImportedAt       sql.NullString `json:"imported_at"`
 	RemovedAt        sql.NullString `json:"removed_at"`
 	ClientDownloadID string         `json:"client_download_id"`
+	QueueID          sql.NullInt64  `json:"queue_id"`
+	WireID           sql.NullInt64  `json:"wire_id"`
 }
 
 type Episode struct {
@@ -148,6 +150,7 @@ type FileOp struct {
 	Status          string         `json:"status"`
 	CreatedAt       string         `json:"created_at"`
 	FinishedAt      sql.NullString `json:"finished_at"`
+	Ancillary       int64          `json:"ancillary"`
 }
 
 type FileOpLeftover struct {

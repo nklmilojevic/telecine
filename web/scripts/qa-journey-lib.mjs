@@ -36,3 +36,34 @@ export function checkWithDoctor({ bin, dataDir, roots, timeoutMs = DOCTOR_TIMEOU
 	}
 	return { ok: res.status === 0, exit: `exit ${res.status}`, report };
 }
+
+// waitForLibraryWritesToSettle waits until no Radarr or Sonarr command is
+// queued or running, so doctor does not read an import's temp file or hold
+// as a leftover. A journey that failed may have left its commands running,
+// or the browser signed out, so it asks Telecine directly with the API key
+// getState reports now. Every poll's state read, requests and bodies share
+// the deadline. Returns null once settled, otherwise why not.
+export async function waitForLibraryWritesToSettle(getState, timeoutMs = 120_000) {
+	const deadline = Date.now() + timeoutMs;
+	let busy = [];
+	while (Date.now() < deadline) {
+		const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+		busy = await listBusyCommands(getState, signal).catch((err) => [`listing commands: ${err?.message || err}`]);
+		if (busy.length === 0) return null;
+		await new Promise((resolve) => setTimeout(resolve, Math.min(500, Math.max(0, deadline - Date.now()))));
+	}
+	return `library writes did not settle within ${timeoutMs / 1000}s: ${busy.join(', ')}`;
+}
+
+async function listBusyCommands(getState, signal) {
+	const { telecineUrl, apiKey } = await getState({ signal });
+	const out = [];
+	for (const pathname of ['/api/v3/command', '/sonarr/api/v3/command']) {
+		const res = await fetch(`${telecineUrl}${pathname}`, { headers: { 'X-Api-Key': apiKey }, signal });
+		if (!res.ok) return [`${pathname}: HTTP ${res.status}`];
+		for (const c of await res.json()) {
+			if (c.status === 'queued' || c.status === 'started') out.push(`${c.name} (${c.status})`);
+		}
+	}
+	return out;
+}

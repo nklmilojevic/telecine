@@ -248,6 +248,11 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		isUser := cmd.Trigger == domain.CommandTriggerManual
 		grabbed, err := svc.SearchMovies(ctx, body.MovieIDs, isUser)
+		if err != nil && grabbed > 0 {
+			// A search goes on past a movie it could not check, so its
+			// grabs may follow the error: the report names no order.
+			return "", fmt.Errorf("grabbed %d release(s) while processing the search for %d movie(s); %w", grabbed, len(body.MovieIDs), err)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -272,17 +277,20 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		ids := normalizeIDList(body.MovieID, body.MovieIDs)
 		count, err := svc.RescanMovies(ctx, ids)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Rescanned %d movie(s)", count), nil
+		return rescanResult(count, "movie(s)", err)
 	})
 	r.RegisterHandler(CommandRssSync, func(ctx context.Context, _ domain.Command) (string, error) {
 		res, err := svc.RssSync(ctx)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed), nil
+		msg := fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed)
+		if len(res.GrabErrors) > 0 {
+			// Such as a queue it could not read, without which nothing
+			// was grabbed: not the same as nothing approved.
+			msg += fmt.Sprintf("; %d error(s) during grab evaluation: %s", len(res.GrabErrors), strings.Join(res.GrabErrors, "; "))
+		}
+		return msg, nil
 	})
 	r.RegisterHandler(CommandRenameFiles, func(ctx context.Context, cmd domain.Command) (string, error) {
 		var body RenameFilesBody
@@ -291,7 +299,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		renamed, err := svc.RenameFiles(ctx, body.MovieID, body.Files)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d file(s)")
 		}
 		return fmt.Sprintf("Renamed %d file(s)", renamed), nil
 	})
@@ -302,7 +310,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		renamed, err := svc.RenameMovies(ctx, body.MovieIDs)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d file(s)")
 		}
 		return fmt.Sprintf("Renamed %d file(s)", renamed), nil
 	})
@@ -413,10 +421,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
 		count, err := svc.RescanSeries(ctx, ids)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Rescanned %d series", count), nil
+		return rescanResult(count, "series", err)
 	})
 	r.RegisterHandler(CommandRenameSeries, func(ctx context.Context, cmd domain.Command) (string, error) {
 		var body RenameSeriesBody
@@ -426,7 +431,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
 		renamed, err := svc.RenameSeries(ctx, ids, body.Files)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d episode file(s)")
 		}
 		return fmt.Sprintf("Renamed %d episode file(s)", renamed), nil
 	})
@@ -436,10 +441,15 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 			return "", err
 		}
 		imported, err := svc.DownloadedEpisodesScan(ctx, body.Path, body.DownloadClientID, body.ImportMode)
+		msg := fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported)
+		var notices *ScanNotices
+		if errors.As(err, &notices) && error(notices) == err {
+			return msg + "; " + notices.Error(), nil
+		}
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported), nil
+		return msg, nil
 	})
 	r.RegisterHandler(CommandSubtitleSearch, func(ctx context.Context, _ domain.Command) (string, error) {
 		return svc.SearchWantedSubtitles(ctx)
@@ -665,7 +675,9 @@ func (r *CommandRunner) GetCommand(ctx context.Context, id int64) (domain.Comman
 	return commandFromSQLC(row)
 }
 
-// ListCommands returns recent commands ordered newest first.
+// ListCommands returns recent commands ordered newest first. The first
+// page also holds every queued or running command, however old, so a
+// caller can tell when nothing is left to run.
 func (r *CommandRunner) ListCommands(ctx context.Context, limit, offset int) ([]domain.Command, error) {
 	if r.store == nil {
 		return nil, errors.New("command runner requires store")
@@ -676,10 +688,16 @@ func (r *CommandRunner) ListCommands(ctx context.Context, limit, offset int) ([]
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := r.store.ReadQueries().ListCommands(ctx, sqlc.ListCommandsParams{
-		Limit:  int64(limit),
-		Offset: int64(offset),
-	})
+	var rows []sqlc.Command
+	var err error
+	if offset == 0 {
+		rows, err = r.store.ReadQueries().ListRecentAndActiveCommands(ctx, int64(limit))
+	} else {
+		rows, err = r.store.ReadQueries().ListCommands(ctx, sqlc.ListCommandsParams{
+			Limit:  int64(limit),
+			Offset: int64(offset),
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list commands: %w", err)
 	}
@@ -1820,4 +1838,13 @@ func parseTimestamp(raw string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return t.UTC(), nil
+}
+
+// partialProgress is a command's error after it did part of its work:
+// what it finished, in format, then what stopped it.
+func partialProgress(err error, done int, format string) error {
+	if done <= 0 {
+		return err
+	}
+	return fmt.Errorf(format+" before an error: %w", done, err)
 }

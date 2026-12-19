@@ -119,16 +119,9 @@ func (b *Builder) BuildFileName(movie domain.Movie, movieFile domain.MovieFile, 
 	splitPatterns := splitPathSegments(pattern)
 	components := make([]string, 0, len(splitPatterns))
 	for _, seg := range splitPatterns {
-		component := strings.TrimSpace(b.replaceTokens(seg, handlers))
-		component = collapseSeparators(component)
-		component = regexReplaceAll(trimSeparatorsRegex, component, "")
-		component = strings.ReplaceAll(component, "{ellipsis}", "...")
-		component = ReplaceReservedDeviceNames(component)
-		component = truncateComponentBytes(component, b.maxFileNameBytes)
-		if isUnsafeOrEmptySegment(component) {
-			continue
+		if component, ok := b.renderComponent(seg, handlers); ok {
+			components = append(components, component)
 		}
-		components = append(components, component)
 	}
 
 	if len(components) == 0 {
@@ -154,6 +147,70 @@ func (b *Builder) BuildFilePath(movie domain.Movie, movieFile domain.MovieFile, 
 		fileName = dir + base
 	}
 	return filepath.Join(movie.Path, fileName+ext)
+}
+
+// renderComponent renders one path segment of a naming format and cleans
+// it as a path component; ok is false for a segment that renders to
+// nothing, which BuildFileName drops.
+func (b *Builder) renderComponent(seg string, handlers map[string]tokenHandler) (string, bool) {
+	component := strings.TrimSpace(b.replaceTokens(seg, handlers))
+	component = collapseSeparators(component)
+	component = regexReplaceAll(trimSeparatorsRegex, component, "")
+	component = strings.ReplaceAll(component, "{ellipsis}", "...")
+	component = ReplaceReservedDeviceNames(component)
+	component = truncateComponentBytes(component, b.maxFileNameBytes)
+	return component, !isUnsafeOrEmptySegment(component)
+}
+
+// FileFolderIsReleaseIndependent reports whether the folder BuildFilePath
+// puts a movie's file in is decided by the movie alone: no folder segment
+// of StandardMovieFormat holds a token of the file (its quality, media
+// info, release group, edition, custom formats). A file token decides the
+// folder even where it renders empty for most files, as an HDR token does.
+func (b *Builder) FileFolderIsReleaseIndependent(movie domain.Movie) bool {
+	if !b.config.RenameMovies {
+		// The file keeps its original name, which has no folder.
+		return true
+	}
+	segments := splitPathSegments(b.config.StandardMovieFormat)
+	if len(segments) < 2 {
+		return true
+	}
+	movieOnly := b.buildHandlers(movie, domain.MovieFile{}, nil, false, false)
+	// A file with an edition and media info registers every file token.
+	all := b.buildHandlers(movie, domain.MovieFile{Edition: "x", MediaInfo: &domain.MediaInfo{}}, nil, false, true)
+	// fileToken reports whether seg holds a token of the file.
+	fileToken := func(seg string) (file, ok bool) {
+		m, err := titleRegex.FindStringMatch(seg)
+		for ; m != nil && err == nil; m, err = titleRegex.FindNextMatch(m) {
+			key := simplifyToken(m.GroupByName("token").String())
+			_, known := all[key]
+			_, movieToken := movieOnly[key]
+			if known && !movieToken {
+				file = true
+			}
+		}
+		return file, err == nil
+	}
+	for _, seg := range segments[:len(segments)-1] {
+		if file, ok := fileToken(seg); file || !ok {
+			return false
+		}
+	}
+	// The file name segment is dropped when it renders empty, and the
+	// folder segment before it names the file instead. One with file
+	// tokens is kept for every file only if what is left of it with those
+	// tokens empty, as BuildFileName cleans it, is still a name.
+	last := segments[len(segments)-1]
+	file, ok := fileToken(last)
+	if !ok {
+		return false
+	}
+	if !file {
+		return true
+	}
+	_, kept := b.renderComponent(last, movieOnly)
+	return kept
 }
 
 // BuildFolderName renders the relative movie folder name from MovieFolderFormat.

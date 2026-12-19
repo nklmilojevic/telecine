@@ -4,14 +4,44 @@
     "catalog": [],
     "client": {
       "added": [
-        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]"
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv] magnet:?xt=urn:btih:AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F\u0026dn=Fallout.S01E01.1080p.WEB-DL.x264-GRP"
       ],
       "marked": null,
       "removed": null
     },
     "events": [
-      "episodeGrabbed/created",
-      "queueUpdated/updated"
+      {
+        "event": "episodeGrabbed/created",
+        "resource": {
+          "episodeIds": [
+            1
+          ],
+          "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+          "queueId": 1269169957,
+          "seriesId": 1,
+          "state": "queued",
+          "status": "ok",
+          "statusMessages": [],
+          "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+        }
+      },
+      {
+        "event": "queueUpdated/updated",
+        "resource": [
+          {
+            "episodeIds": [
+              1
+            ],
+            "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+            "queueId": 1269169957,
+            "seriesId": 1,
+            "state": "queued",
+            "status": "ok",
+            "statusMessages": [],
+            "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
@@ -112,6 +142,7 @@
     ],
     "queue": [
       {
+        "queueId": 1269169957,
         "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
         "downloadClientId": 1,
         "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
@@ -138,7 +169,6 @@
         },
         "addedAt": "2026-12-15T12:01:00Z",
         "updatedAt": "2026-12-15T12:01:00Z",
-        "queueId": 1269169957,
         "mediaType": "series",
         "seriesId": 1,
         "episodeIds": [
@@ -156,15 +186,57 @@
     "catalog": [],
     "client": {
       "added": [
-        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]",
-        "Fallout.S01E02.1080p.BluRay.x264-GRP [tv]"
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv] magnet:?xt=urn:btih:AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F\u0026dn=Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "Fallout.S01E02.1080p.BluRay.x264-GRP [tv] magnet:?xt=urn:btih:191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441\u0026dn=Fallout.S01E02.1080p.BluRay.x264-GRP"
       ],
       "marked": null,
       "removed": null
     },
     "events": [
-      "episodeGrabbed/created",
-      "queueUpdated/updated"
+      {
+        "event": "episodeGrabbed/created",
+        "resource": {
+          "episodeIds": [
+            2
+          ],
+          "id": "191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441",
+          "queueId": 1556649549,
+          "seriesId": 1,
+          "state": "queued",
+          "status": "ok",
+          "statusMessages": [],
+          "title": "Fallout.S01E02.1080p.BluRay.x264-GRP"
+        }
+      },
+      {
+        "event": "queueUpdated/updated",
+        "resource": [
+          {
+            "episodeIds": [
+              1
+            ],
+            "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+            "queueId": 1269169957,
+            "seriesId": 1,
+            "state": "queued",
+            "status": "ok",
+            "statusMessages": [],
+            "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+          },
+          {
+            "episodeIds": [
+              2
+            ],
+            "id": "191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441",
+            "queueId": 1556649549,
+            "seriesId": 1,
+            "state": "queued",
+            "status": "ok",
+            "statusMessages": [],
+            "title": "Fallout.S01E02.1080p.BluRay.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
@@ -345,6 +417,7 @@
     ],
     "queue": [
       {
+        "queueId": 1269169957,
         "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
         "downloadClientId": 1,
         "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
@@ -371,7 +444,6 @@
         },
         "addedAt": "2026-12-15T12:01:00Z",
         "updatedAt": "2026-12-15T12:01:00Z",
-        "queueId": 1269169957,
         "mediaType": "series",
         "seriesId": 1,
         "episodeIds": [
@@ -380,6 +452,7 @@
         "seasonNumber": 1
       },
       {
+        "queueId": 1556649549,
         "id": "191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441",
         "downloadClientId": 1,
         "title": "Fallout.S01E02.1080p.BluRay.x264-GRP",
@@ -406,7 +479,6 @@
         },
         "addedAt": "2026-12-15T12:02:00Z",
         "updatedAt": "2026-12-15T12:02:00Z",
-        "queueId": 1556649549,
         "mediaType": "series",
         "seriesId": 1,
         "episodeIds": [
@@ -435,13 +507,10 @@
     ],
     "client": {
       "added": [
-        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]",
-        "Fallout.S01E02.1080p.BluRay.x264-GRP [tv]"
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv] magnet:?xt=urn:btih:AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F\u0026dn=Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "Fallout.S01E02.1080p.BluRay.x264-GRP [tv] magnet:?xt=urn:btih:191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441\u0026dn=Fallout.S01E02.1080p.BluRay.x264-GRP"
       ],
-      "marked": [
-        "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
-        "191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441"
-      ],
+      "marked": null,
       "removed": [
         {
           "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
@@ -454,13 +523,68 @@
       ]
     },
     "events": [
-      "episodeImported/created",
-      "episodeFile/created",
-      "seriesUpdated/updated",
-      "episodeImported/created",
-      "episodeFile/created",
-      "seriesUpdated/updated",
-      "queueUpdated/sync"
+      {
+        "event": "episodeImported/created",
+        "resource": {
+          "episodeFile": {
+            "id": 1,
+            "relativePath": "Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+            "seriesId": 1
+          },
+          "episodeIds": [
+            1
+          ]
+        }
+      },
+      {
+        "event": "episodeFile/created",
+        "resource": {
+          "id": 1,
+          "relativePath": "Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+          "seriesId": 1
+        }
+      },
+      {
+        "event": "seriesUpdated/updated",
+        "resource": {
+          "id": 1,
+          "status": "continuing",
+          "title": "Fallout"
+        }
+      },
+      {
+        "event": "episodeImported/created",
+        "resource": {
+          "episodeFile": {
+            "id": 2,
+            "relativePath": "Season 1/Fallout.S01E02.1080p.BluRay.x264-GRP.mkv",
+            "seriesId": 1
+          },
+          "episodeIds": [
+            2
+          ]
+        }
+      },
+      {
+        "event": "episodeFile/created",
+        "resource": {
+          "id": 2,
+          "relativePath": "Season 1/Fallout.S01E02.1080p.BluRay.x264-GRP.mkv",
+          "seriesId": 1
+        }
+      },
+      {
+        "event": "seriesUpdated/updated",
+        "resource": {
+          "id": 1,
+          "status": "continuing",
+          "title": "Fallout"
+        }
+      },
+      {
+        "event": "queueUpdated/sync",
+        "resource": []
+      }
     ],
     "files": [
       "downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
@@ -736,13 +860,10 @@
     ],
     "client": {
       "added": [
-        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]",
-        "Fallout.S01E02.1080p.BluRay.x264-GRP [tv]"
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv] magnet:?xt=urn:btih:AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F\u0026dn=Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "Fallout.S01E02.1080p.BluRay.x264-GRP [tv] magnet:?xt=urn:btih:191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441\u0026dn=Fallout.S01E02.1080p.BluRay.x264-GRP"
       ],
-      "marked": [
-        "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
-        "191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441"
-      ],
+      "marked": null,
       "removed": [
         {
           "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",

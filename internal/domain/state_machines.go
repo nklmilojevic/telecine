@@ -101,6 +101,8 @@ type TrackedDownloadStatusMessage struct {
 
 // TrackedDownload tracks an active download from a download client through import.
 type TrackedDownload struct {
+	// QueueID is the ID of the download's queue entry.
+	QueueID            int64                          `json:"queueId"`
 	ID                 string                         `json:"id"`
 	DownloadClientID   int64                          `json:"downloadClientId"`
 	Title              string                         `json:"title"`
@@ -368,11 +370,25 @@ func (s DownloadJobState) Wire() (TrackedDownloadState, bool) {
 		return TrackedDownloadStateImported, true
 	case DownloadJobFailed:
 		return TrackedDownloadStateFailed, true
-	case DownloadJobIgnored:
-		return TrackedDownloadStateIgnored, true
 	default:
+		// Ignored, removed and gone jobs have left the queue.
 		return "", false
 	}
+}
+
+// Wire is the job's queue state, as State.Wire, with an authorised
+// removal shown by its authority: an import's as imported, and a failed
+// download's as failed. A user's removal stays only while the client has
+// not removed the item, so the user can ask again or dismiss it; it shows
+// as imported if an import of the job committed, else as failed.
+func (j DownloadJobFacts) Wire() (TrackedDownloadState, bool) {
+	if j.State != DownloadJobRemovalAuthorised {
+		return j.State.Wire()
+	}
+	if j.Removal == DownloadJobRemovalImport || j.Removal == DownloadJobRemovalUser && j.Imported {
+		return TrackedDownloadStateImported, true
+	}
+	return TrackedDownloadStateFailed, true
 }
 
 // DownloadJobEvent is what moves a download job from one state to another.
@@ -410,6 +426,11 @@ const (
 	DownloadJobIgnore DownloadJobEvent = "ignore"
 	// DownloadJobVanish: the client no longer lists the job's item.
 	DownloadJobVanish DownloadJobEvent = "vanish"
+	// DownloadJobRemovalRefused: the client refused an authorised removal
+	// and deleted nothing (the item is not ready, or would reach the
+	// library), or a user's removal of an item of unknown generation was
+	// cut short and is not replayed. The item stays where it is.
+	DownloadJobRemovalRefused DownloadJobEvent = "removal_refused"
 )
 
 // AllDownloadJobEvents lists every DownloadJobEvent.
@@ -418,7 +439,7 @@ func AllDownloadJobEvents() []DownloadJobEvent {
 		DownloadJobListed, DownloadJobClientCompleted, DownloadJobImportStarted, DownloadJobImportCommitted,
 		DownloadJobImportFailed, DownloadJobClientResumed, DownloadJobAuthorise, DownloadJobClientRemoved,
 		DownloadJobProofLost, DownloadJobClientFailed, DownloadJobFailedCleanup, DownloadJobUserRemove,
-		DownloadJobIgnore, DownloadJobVanish,
+		DownloadJobIgnore, DownloadJobVanish, DownloadJobRemovalRefused,
 	}
 }
 
@@ -454,6 +475,11 @@ type DownloadJobFacts struct {
 	State      DownloadJobState
 	Generation string
 	Removal    DownloadJobRemoval
+	// Imported records whether an import of the job committed. Wire uses it
+	// to display a user's removal, and Next uses it to restore the job's
+	// state after a refused removal; transitions carry it and set it on
+	// DownloadJobImportCommitted.
+	Imported bool
 }
 
 var (
@@ -482,14 +508,22 @@ var downloadJobTransitions = map[DownloadJobEvent]map[DownloadJobState]DownloadJ
 		DownloadJobCompleted: DownloadJobFailed, DownloadJobImportBlocked: DownloadJobFailed,
 	},
 	DownloadJobFailedCleanup: {DownloadJobFailed: DownloadJobRemovalAuthorised},
-	DownloadJobUserRemove:    allTo(removable, DownloadJobRemovalAuthorised),
+	DownloadJobUserRemove: func() map[DownloadJobState]DownloadJobState {
+		m := allTo(removable, DownloadJobRemovalAuthorised)
+		// The user's request takes over a removal authorised on another
+		// authority (Next).
+		m[DownloadJobRemovalAuthorised] = DownloadJobRemovalAuthorised
+		return m
+	}(),
 	DownloadJobIgnore: func() map[DownloadJobState]DownloadJobState {
 		m := allTo(removable, DownloadJobIgnored)
-		// Only a user's removal of unknown generation that did not happen:
-		// it is never replayed (Next).
+		// A removal that did not happen is dropped, never replayed (Next).
 		m[DownloadJobRemovalAuthorised] = DownloadJobIgnored
 		return m
 	}(),
+	// A refused removal ends its authority, and the job is what it was
+	// left as: imported once an import of it committed, else failed (Next).
+	DownloadJobRemovalRefused: {DownloadJobRemovalAuthorised: DownloadJobImported},
 	DownloadJobVanish: func() map[DownloadJobState]DownloadJobState {
 		m := allTo(removable, DownloadJobGone)
 		// The item went while its removal was authorised: the removal
@@ -524,7 +558,7 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 	if !ok {
 		return j, fmt.Errorf("%w: download job %s on %s", ErrInvalidStateTransition, j.State, ev)
 	}
-	next := DownloadJobFacts{State: to, Generation: j.Generation, Removal: j.Removal}
+	next := DownloadJobFacts{State: to, Generation: j.Generation, Removal: j.Removal, Imported: j.Imported || ev == DownloadJobImportCommitted}
 	switch ev {
 	case DownloadJobVanish, DownloadJobIgnore:
 	default:
@@ -570,6 +604,10 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 			return j, fmt.Errorf("%w: bound to %s, the client removed %q", ErrGenerationChanged, j.Generation, observed)
 		}
 	case DownloadJobUserRemove:
+		// A removal the user already authorised is not asked for again.
+		if j.State == DownloadJobRemovalAuthorised && j.Removal == DownloadJobRemovalUser {
+			return j, fmt.Errorf("%w: download job %s with a %q removal on %s", ErrInvalidStateTransition, j.State, j.Removal, ev)
+		}
 		// The removal is for the item the user's request saw: its
 		// generation, when the client names one, is recorded with it.
 		if j.Generation == "" {
@@ -578,15 +616,20 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 		next.Removal = DownloadJobRemovalUser
 	case DownloadJobIgnore:
 		if j.State == DownloadJobRemovalAuthorised {
-			// A user's removal of an item that cannot be told from a later
-			// one under its ID, which did not happen, is dropped rather
-			// than replayed: the user asks again. Any other authorised
-			// removal is carried out or proven gone.
-			if j.Removal != DownloadJobRemovalUser || j.Generation != "" {
-				return j, fmt.Errorf("%w: download job %s with a %q removal on %s", ErrInvalidStateTransition, j.State, j.Removal, ev)
-			}
+			// The removal did not happen and is dropped, never replayed: a
+			// user's of an item that cannot be told from a later one under
+			// its ID, one the client refuses as read-only, or one the user
+			// dismisses from the queue while it is stuck. The item stays in
+			// its client.
 			next.Removal = ""
 		}
+	case DownloadJobRemovalRefused:
+		// Neither state imports the item again or removes it unasked: the
+		// user removes it again, or dismisses it, from the queue.
+		if !j.Imported {
+			next.State = DownloadJobFailed
+		}
+		next.Removal = ""
 	case DownloadJobProofLost:
 		if j.Removal != DownloadJobRemovalImport {
 			return j, fmt.Errorf("%w: a %s removal is not proof that can be lost", ErrInvalidStateTransition, j.Removal)

@@ -884,6 +884,104 @@ func (q *Queries) ListAllMovieTags(ctx context.Context) ([]MovieTag, error) {
 	return items, nil
 }
 
+const listCatalogFileFolders = `-- name: ListCatalogFileFolders :many
+SELECT DISTINCT CAST(CASE WHEN instr(path, '/') = 0 THEN '.' ELSE rtrim(path, replace(path, '/', '')) END AS TEXT) AS folder FROM (
+    SELECT path FROM movie_files WHERE path <> ''
+    UNION ALL
+    SELECT path FROM episode_files WHERE path <> ''
+)
+ORDER BY 1
+`
+
+// The folders the catalog's movie and episode files are in, wherever their
+// movie or series has moved to since. A bare file name is in the working
+// directory it is relative to.
+func (q *Queries) ListCatalogFileFolders(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogFileFolders)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var folder string
+		if err := rows.Scan(&folder); err != nil {
+			return nil, err
+		}
+		items = append(items, folder)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCatalogMediaFolders = `-- name: ListCatalogMediaFolders :many
+SELECT path FROM movies WHERE path <> ''
+UNION
+SELECT path FROM series WHERE path <> ''
+ORDER BY 1
+`
+
+// The folders the catalog's movies and series name, whatever they hold.
+func (q *Queries) ListCatalogMediaFolders(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogMediaFolders)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		items = append(items, path)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCatalogRootFolderPaths = `-- name: ListCatalogRootFolderPaths :many
+SELECT root_folder_path FROM movies WHERE root_folder_path <> ''
+UNION
+SELECT root_folder_path FROM series WHERE root_folder_path <> ''
+ORDER BY 1
+`
+
+// The root folders the catalog's movies and series still name, registered
+// or not.
+func (q *Queries) ListCatalogRootFolderPaths(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogRootFolderPaths)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var root_folder_path string
+		if err := rows.Scan(&root_folder_path); err != nil {
+			return nil, err
+		}
+		items = append(items, root_folder_path)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listImportExclusions = `-- name: ListImportExclusions :many
 SELECT id, tmdb_id, movie_title, movie_year FROM import_exclusions ORDER BY id
 `

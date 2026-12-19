@@ -34,6 +34,8 @@ import (
 
 type mockDownloadClient struct {
 	cfg domain.DownloadClientConfig
+	// protocol is the one the client takes; torrent when unset.
+	protocol domain.Protocol
 
 	mu             sync.Mutex
 	items          []download.DownloadItem
@@ -42,10 +44,21 @@ type mockDownloadClient struct {
 	markedImported []string
 	outputRoots    []string
 	testCalls      int
+	listCalls      int
+	// markMovesOut makes MarkItemAsImported take the item out of the
+	// listing, as a qBittorrent post-import category does.
+	markMovesOut bool
+	// removeErr fails the next RemoveItem, once.
+	removeErr error
 }
 
 func (m *mockDownloadClient) Config() domain.DownloadClientConfig { return m.cfg }
-func (m *mockDownloadClient) Protocol() domain.Protocol           { return domain.ProtocolTorrent }
+func (m *mockDownloadClient) Protocol() domain.Protocol {
+	if m.protocol != "" {
+		return m.protocol
+	}
+	return domain.ProtocolTorrent
+}
 func (m *mockDownloadClient) Test(context.Context) (*download.ClientInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -72,6 +85,7 @@ func (m *mockDownloadClient) Add(_ context.Context, req download.AddRequest) (st
 func (m *mockDownloadClient) GetItems(context.Context) ([]download.DownloadItem, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.listCalls++
 	out := make([]download.DownloadItem, len(m.items))
 	copy(out, m.items)
 	return out, nil
@@ -80,6 +94,10 @@ func (m *mockDownloadClient) GetItems(context.Context) ([]download.DownloadItem,
 func (m *mockDownloadClient) RemoveItem(_ context.Context, downloadID string, _ bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.removeErr; err != nil {
+		m.removeErr = nil
+		return err
+	}
 	m.removed = append(m.removed, downloadID)
 	filtered := m.items[:0]
 	for _, it := range m.items {
@@ -95,6 +113,15 @@ func (m *mockDownloadClient) MarkItemAsImported(_ context.Context, downloadID st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.markedImported = append(m.markedImported, downloadID)
+	if m.markMovesOut {
+		filtered := m.items[:0]
+		for _, it := range m.items {
+			if !strings.EqualFold(it.DownloadID, downloadID) {
+				filtered = append(filtered, it)
+			}
+		}
+		m.items = filtered
+	}
 	return nil
 }
 
@@ -108,6 +135,12 @@ func (m *mockDownloadClient) snapshotAdded() []download.AddRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]download.AddRequest(nil), m.added...)
+}
+
+func (m *mockDownloadClient) snapshotListCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.listCalls
 }
 
 func (m *mockDownloadClient) snapshotRemoved() []string {
@@ -586,9 +619,9 @@ func TestRSSSyncGrabPollHardlinkImportWebhookLoop(t *testing.T) {
 		t.Fatalf("expected grabbed and imported history events, got %v", eventTypes)
 	}
 
-	// Verify client MarkItemAsImported and RemoveItem called.
-	if len(mockClient.snapshotMarked()) != 1 || len(mockClient.snapshotRemoved()) != 1 {
-		t.Fatalf("expected MarkItemAsImported and RemoveItem called once, marked=%v removed=%v", mockClient.snapshotMarked(), mockClient.snapshotRemoved())
+	// Verify RemoveItem called once; a removed item is not marked imported.
+	if len(mockClient.snapshotMarked()) != 0 || len(mockClient.snapshotRemoved()) != 1 {
+		t.Fatalf("expected RemoveItem called once and no MarkItemAsImported, marked=%v removed=%v", mockClient.snapshotMarked(), mockClient.snapshotRemoved())
 	}
 
 	// Verify webhooks delivered for Grab and Download.

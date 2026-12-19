@@ -102,6 +102,20 @@ func MovieCleanupPending(ctx context.Context, st *store.Store, movieID int64) (b
 	return len(actions) != 0, err
 }
 
+// MovieCleanupUnfinished reports whether a movie has cleanup left to
+// retry: an unfinished file journal group, or cleanup from before the
+// journal that could not be converted. A source removal recovery refused
+// is not: nothing retries it, though MovieCleanupPending still keeps the
+// download for it.
+func MovieCleanupUnfinished(ctx context.Context, st *store.Store, movieID int64) (bool, error) {
+	open, err := fsjournal.HasOpenOps(ctx, st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil || open {
+		return open, err
+	}
+	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), moviePendingCleanupKey(movieID))
+	return len(actions) != 0, err
+}
+
 func seriesPendingCleanupKey(seriesID int64) string {
 	return fmt.Sprintf("importer:pending_cleanup:series:%d", seriesID)
 }
@@ -193,16 +207,17 @@ func SourceHoldPath(actionID, path string) string {
 }
 
 // EpisodeFileBoundToKeptCleanup reports whether the series' kept legacy
-// cleanup records a subtitle replacement for fileID, or for a video it does
-// not name. Startup proves such a replacement against that video, so the
-// file stays until the replacement is resolved.
+// cleanup records a subtitle cleanup bound to fileID, whether or not its
+// replacement still has a stage, or a staged replacement for a video it does
+// not name. Startup proves such a cleanup against that video, so the file
+// stays until the cleanup is resolved.
 func EpisodeFileBoundToKeptCleanup(ctx context.Context, st *store.Store, seriesID, fileID int64) (bool, error) {
 	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), seriesPendingCleanupKey(seriesID))
 	if err != nil {
 		return false, err
 	}
 	for _, a := range actions {
-		if a.SidecarStagePath != "" && (a.BoundVideo == nil || a.BoundVideo.FileID == fileID) {
+		if a.BoundVideo != nil && a.BoundVideo.FileID == fileID || a.SidecarStagePath != "" && a.BoundVideo == nil {
 			return true, nil
 		}
 	}

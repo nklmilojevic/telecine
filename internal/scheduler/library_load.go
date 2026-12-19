@@ -13,7 +13,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/organizer"
-	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -323,72 +322,6 @@ func (s *Service) loadDownloadClientEntries(ctx context.Context) ([]downloadClie
 	return out, nil
 }
 
-type blocklistMetadata struct {
-	sourceTitle string
-	quality     domain.QualityModel
-	languages   []domain.Language
-	indexerName string
-	infoHash    string
-	pubDateNull sql.NullString
-}
-
-func buildBlocklistMetadata(
-	downloadID, title string,
-	protocol domain.Protocol,
-	indexerName string,
-	trackedQuality *domain.QualityModel,
-	dlHistory []domain.HistoryEvent,
-) blocklistMetadata {
-	sourceTitle := strings.TrimSpace(title)
-	quality := parser.ParseQuality(sourceTitle)
-	if trackedQuality != nil && trackedQuality.Quality.ID != 0 {
-		quality = *trackedQuality
-	}
-	langs := parser.ParseLanguages(sourceTitle)
-	var infoHash string
-	var pubDateNull sql.NullString
-
-	if grabbed := latestHistoryEventOfType(dlHistory, domain.HistoryEventGrabbed); grabbed != nil {
-		if strings.TrimSpace(grabbed.SourceTitle) != "" {
-			sourceTitle = grabbed.SourceTitle
-		}
-		if grabbed.Quality.Quality.ID != 0 {
-			quality = grabbed.Quality
-		}
-		if len(grabbed.Languages) > 0 {
-			langs = grabbed.Languages
-		}
-		if idx := grabbed.Data["indexer"]; idx != "" {
-			indexerName = idx
-		}
-		if h := grabbed.Data["torrentInfoHash"]; h != "" {
-			infoHash = strings.ToUpper(h)
-		}
-		if pd := strings.TrimSpace(grabbed.Data["publishedDate"]); pd != "" {
-			pubDateNull = sql.NullString{String: pd, Valid: true}
-		}
-	}
-
-	if infoHash == "" && protocol == domain.ProtocolTorrent && isHexHash(downloadID) {
-		infoHash = strings.ToUpper(strings.TrimSpace(downloadID))
-	}
-	if len(langs) == 0 {
-		langs = []domain.Language{domain.LanguageUnknown}
-	}
-	if sourceTitle == "" {
-		sourceTitle = downloadID
-	}
-
-	return blocklistMetadata{
-		sourceTitle: sourceTitle,
-		quality:     quality,
-		languages:   langs,
-		indexerName: indexerName,
-		infoHash:    infoHash,
-		pubDateNull: pubDateNull,
-	}
-}
-
 func (s *Service) loadNotifications(ctx context.Context) ([]domain.NotificationConfig, error) {
 	rows, err := s.store.ReadQueries().ListNotifications(ctx)
 	if err != nil {
@@ -490,14 +423,25 @@ func (s *Service) loadRemotePathMappings(ctx context.Context) ([]domain.RemotePa
 	return out, nil
 }
 
+// loadRootFolders returns every root folder: those registered and the
+// configured ones.
 func (s *Service) loadRootFolders(ctx context.Context) ([]string, error) {
+	all, _, _, err := s.loadRootFolderLists(ctx)
+	return all, err
+}
+
+// loadRootFolderLists returns, from one read, every root folder, the movie
+// root candidates (every registered root but those registered for series,
+// and the configured ones), and the roots registered for series. Where
+// movie and series roots overlap, importer.EnsureContainedInMovieRoots
+// decides which owns a path: the most specific.
+func (s *Service) loadRootFolderLists(ctx context.Context) (all, movie, series []string, err error) {
 	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list root folders: %w", err)
+		return nil, nil, nil, fmt.Errorf("list root folders: %w", err)
 	}
-	seen := make(map[string]struct{})
-	var roots []string
-	add := func(p string) {
+	seenAll, seenMovie, seenSeries := make(map[string]struct{}), make(map[string]struct{}), make(map[string]struct{})
+	add := func(dst *[]string, seen map[string]struct{}, p string) {
 		trimmed := strings.TrimSpace(p)
 		if trimmed == "" {
 			return
@@ -507,15 +451,21 @@ func (s *Service) loadRootFolders(ctx context.Context) ([]string, error) {
 			return
 		}
 		seen[cleaned] = struct{}{}
-		roots = append(roots, cleaned)
+		*dst = append(*dst, cleaned)
 	}
 	for _, r := range rows {
-		add(r.Path)
+		add(&all, seenAll, r.Path)
+		if strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) {
+			add(&series, seenSeries, r.Path)
+		} else {
+			add(&movie, seenMovie, r.Path)
+		}
 	}
 	for _, p := range s.rootFolders {
-		add(p)
+		add(&all, seenAll, p)
+		add(&movie, seenMovie, p)
 	}
-	return roots, nil
+	return all, movie, series, nil
 }
 
 func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
@@ -685,19 +635,6 @@ func parseSeasonPackUpgradeType(raw string) decision.SeasonPackUpgradeType {
 	default:
 		return decision.SeasonPackUpgradeAll
 	}
-}
-
-func latestHistoryEventOfType(events []domain.HistoryEvent, eventType domain.HistoryEventType) *domain.HistoryEvent {
-	var latest *domain.HistoryEvent
-	for i := range events {
-		if events[i].EventType != eventType {
-			continue
-		}
-		if latest == nil || events[i].Date.After(latest.Date) {
-			latest = &events[i]
-		}
-	}
-	return latest
 }
 
 type downloadClientEntry struct {

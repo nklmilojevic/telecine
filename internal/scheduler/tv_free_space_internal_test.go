@@ -1,13 +1,10 @@
 package scheduler
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/nklmilojevic/telecine/internal/store"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/importer"
@@ -76,16 +73,6 @@ func TestTVFreeSpaceChargesASubtitleLinkedOrMovedOnTheSameFilesystem(t *testing.
 	}
 }
 
-func openR10TestStore(t *testing.T, dir string) *store.Store {
-	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(dir, "r10.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
-}
-
 //   - validateTVImportFreeSpace charges copied sidecar bytes alongside video bytes.
 //   - validateTVImportFreeSpace groups destinations by shared backing capacity (isSameCapacityFilesystem)
 //     even when bind mounts report distinct rename/link filesystems (isSameFilesystem == false).
@@ -105,7 +92,10 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 		}
 	}
 
-	// Video moves on same FS (0 video copy bytes), but large sidecar copies (5 MiB).
+	// Everything is on one filesystem, so the video's move copies nothing,
+	// but its sidecar, moved with it as the importer plans, is charged its
+	// 5 MiB: the check never asks a sidecar's filesystem, since any link or
+	// move may fall back to a copy.
 	vidSrc := filepath.Join(dlDir, "Severance.S01E01.mkv")
 	subSrc := filepath.Join(dlDir, "Severance.S01E01.en.srt")
 	if err := os.WriteFile(vidSrc, make([]byte, 1024), 0o644); err != nil {
@@ -138,7 +128,7 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 			Sidecars: []importer.EpisodeSidecarIntent{{
 				Source:      subSrc,
 				Destination: filepath.Join(s1Dir, "Severance - S01E01 - Pilot.en.srt"),
-				Mode:        importer.TransferModeCopy,
+				Mode:        importer.TransferModeMove,
 			}},
 		},
 	}
@@ -205,6 +195,50 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 		err := svcBind.validateTVImportFreeSpace(series, seriesDir, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands)
 		if shortPath == "" && err != nil || shortPath != "" && !errors.Is(err, ErrInsufficientDiskSpace) {
 			t.Fatalf("unknown capacity with shortfall at %q: %v", shortPath, err)
+		}
+	}
+}
+
+// A subtitle already hard-linked to its destination is not placed again,
+// so it needs no copy space.
+func TestTVFreeSpaceDoesNotChargeASubtitleAlreadyLinkedToItsDestination(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := openR10TestStore(t, tmp)
+	dlDir, seasonDir := filepath.Join(tmp, "dl"), filepath.Join(tmp, "tv", "Severance", "Season 01")
+	for _, d := range []string{dlDir, seasonDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	vidSrc, subSrc := filepath.Join(dlDir, "Severance.S01E01.mkv"), filepath.Join(dlDir, "Severance.S01E01.en.srt")
+	subDest := filepath.Join(seasonDir, "Severance - S01E01 - Pilot.en.srt")
+	for path, size := range map[string]int{vidSrc: 1024, subSrc: 5 << 20} {
+		if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(subSrc, subDest); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(ServiceConfig{Store: st},
+		WithFreeSpaceProvider(func(string) (int64, error) { return 4 << 20, nil }),
+		WithSameFilesystemProvider(func(string, string) (bool, error) { return true, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	series := domain.Series{ID: 1, Title: "Severance", Path: filepath.Dir(seasonDir), RootFolderPath: filepath.Join(tmp, "tv"), SeasonFolder: true}
+	for _, mode := range []importer.TransferMode{importer.TransferModeMove, importer.TransferModeHardlink} {
+		cands := []importer.EpisodeCandidateAssessment{{
+			SourcePath: vidSrc, DestinationPath: filepath.Join(seasonDir, "Severance - S01E01 - Pilot.mkv"),
+			Episodes:    []domain.Episode{{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1}},
+			EpisodeFile: domain.EpisodeFile{Size: 1024},
+			Sidecars:    []importer.EpisodeSidecarIntent{{Source: subSrc, Destination: subDest, Mode: mode}},
+		}}
+		if err := svc.validateTVImportFreeSpace(series, series.Path, tvMediaManagementSettings{}, mode, domain.ProtocolUsenet, mode == importer.TransferModeMove, cands); err != nil {
+			t.Fatalf("%s: a subtitle already linked to its destination was charged: %v", mode, err)
 		}
 	}
 }

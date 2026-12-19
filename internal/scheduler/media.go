@@ -16,9 +16,10 @@ import (
 // choices differ between a movie and a series.
 type mediaAdapter interface {
 	mediaType() domain.MediaType
-	// prepare loads what target needs for an item. The live refresh loads
+	// prepare loads what target needs for an item, whose job, if it has
+	// one, targets knownSeriesID (0 when none). The live refresh loads
 	// lazily; the full poll has loaded everything and returns nil.
-	prepare(ctx context.Context, title string, known jobs.Details) error
+	prepare(ctx context.Context, title string, knownSeriesID int64) error
 	// target fills in what d does not know yet: the movie, or the series,
 	// episodes and season, that an item's title names.
 	target(title string, d *jobs.Details)
@@ -28,37 +29,52 @@ type mediaAdapter interface {
 	// importable says why a completed job cannot be imported now, as a
 	// block title and message, or "" when it can.
 	importable(ctx context.Context, job sqlc.DownloadJob, item download.DownloadItem) (title, msg string)
-	// importDownload imports a job in state importing and reads the job
-	// back; the importer commits it imported itself. An error is one the
-	// poll reports, with the job left as it is.
+	// importDownload runs the import for a job in state importing and
+	// reads the durable job back; the importer commits it imported itself.
+	// A returned error is reported by the poll and does not imply that the
+	// import failed to commit.
 	importDownload(ctx context.Context, p *clientPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, importOutcome, error)
 
 	// owns reports whether the job names its movie or series; loaded,
 	// whether this poll has it.
 	owns(job sqlc.DownloadJob) bool
 	loaded(job sqlc.DownloadJob) bool
-	// settle runs, under the media lock, what the import left to retry,
-	// and returns why its cleanup is unfinished, or nil, as proof. err is
-	// a failure the poll reports.
-	settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem, cleanup bool) (proof, err error)
-	// proveRemoval proves, under the media lock and after settle, that the
-	// client may delete the item now.
+	// settle runs, under the media lock, what the import left to retry.
+	// cleanup is why the import's cleanup is unfinished, or nil. removal,
+	// when not nil, is why the client may not delete the item, which
+	// settle already knows; when nil, proveRemoval decides. err is a
+	// failure the poll reports.
+	settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) (cleanup, removal, err error)
+	// proveRemoval completes, under the media lock and after a settle that
+	// returned no removal error, the proof that the client may delete the
+	// item now. Removal needs both to pass.
 	proveRemoval(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error
+	// proveWhole is proveRemoval for telling the client the import
+	// finished rather than deleting the item: the download holds nothing
+	// the import did not take, whatever named its targets.
+	proveWhole(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error
 
-	// importUnfinished: a client failure is not acted on while true.
+	// importUnfinished: a client failure is not acted on while true;
+	// false does not veto it.
 	importUnfinished(ctx context.Context, job sqlc.DownloadJob) (bool, error)
 	// retryLater queues a search again for what a job that just failed in
 	// this poll targeted; retry runs the queued searches once the poll has
 	// released its gate.
 	retryLater(job sqlc.DownloadJob)
 	retry(ctx context.Context) (int, []error)
-	// recordFailure blocklists the job's release and, when blocklistOnly
-	// is "", records the failure in history, in one transaction.
-	recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error
+	// recordFailure blocklists the job's release with message and, given
+	// hist, records the failed download in history, in q's transaction.
+	recordFailure(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, message string, hist *failureHistory, now time.Time) error
 	// failed is told of a job that just failed in this poll.
 	failed(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time)
 	// redownload searches again after the user blocklisted a queue item.
 	redownload(ctx context.Context, job sqlc.DownloadJob)
+}
+
+// failureHistory is what history records of a failed download.
+type failureHistory struct {
+	cfg        domain.DownloadClientConfig
+	downloadID string
 }
 
 // importOutcome is what an import left, for the shared bookkeeping.
@@ -73,8 +89,6 @@ type importOutcome struct {
 	title string
 	// kept are the job's messages once imported.
 	kept []domain.TrackedDownloadStatusMessage
-	// announce, when set, runs once the client is told of the import.
-	announce func()
 }
 
 // adapterFor is the adapter of a media type: series downloads are TV's,

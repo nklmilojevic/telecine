@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"syscall"
 )
 
 // ErrDestinationExists means a file the journal did not write occupies a
@@ -30,12 +31,13 @@ func exists(fsys pathFS, path string) (fs.FileInfo, bool, error) {
 // the parent of every directory on the path, created now or by an earlier
 // attempt whose sync failed, so the whole path survives a crash.
 func mkdirAllSynced(fsys pathFS, root, dir string) error {
-	return dirsSynced(fsys, root, dir, true)
+	return dirsSynced(fsys, root, dir, true, nil)
 }
 
 // dirsSynced syncs the path to dir as mkdirAllSynced does. Unless create is
-// set, a missing directory on it is an error rather than made.
-func dirsSynced(fsys pathFS, root, dir string, create bool) error {
+// set, a missing directory on it is an error rather than made. mode, when
+// set, gives the mode of each directory it makes; otherwise it is 0750.
+func dirsSynced(fsys pathFS, root, dir string, create bool, mode func(dir string) fs.FileMode) error {
 	var chain []string
 	for d := filepath.Clean(dir); d != root && filepath.Dir(d) != d; d = filepath.Dir(d) {
 		chain = append(chain, d)
@@ -46,6 +48,9 @@ func dirsSynced(fsys pathFS, root, dir string, create bool) error {
 		if err != nil {
 			return err
 		}
+		if ok && info.Mode()&fs.ModeSymlink != 0 {
+			return refuse("%q: %w", d, ErrSymlinkInPath)
+		}
 		if ok && !info.IsDir() {
 			return fmt.Errorf("%q is not a directory", d)
 		}
@@ -53,7 +58,11 @@ func dirsSynced(fsys pathFS, root, dir string, create bool) error {
 			return fmt.Errorf("directory %q: %w", d, fs.ErrNotExist)
 		}
 		if !ok {
-			err := fsys.Mkdir(d, 0o750)
+			perm := fs.FileMode(0o750)
+			if mode != nil {
+				perm = mode(d)
+			}
+			err := fsys.Mkdir(d, perm)
 			if errors.Is(err, fs.ErrExist) {
 				// Something appeared there meanwhile; it must be a directory.
 				if info, err = fsys.Lstat(d); err == nil && !info.IsDir() {
@@ -98,8 +107,43 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 	if err := fsys.SyncDir(filepath.Dir(to)); err != nil {
 		return fmt.Errorf("flush directory %q: %w", filepath.Dir(to), err)
 	}
+	// The old name goes only while it still names the linked file: a file
+	// another program put there since is not the one renamed.
+	linked, err := fsys.Lstat(to)
+	if err != nil {
+		return err
+	}
+	now, err := fsys.Lstat(from)
+	if err != nil {
+		return err
+	}
+	if !sameEntry(fsys, now, linked) || !sameEntry(fsys, info, linked) {
+		return refuse("%q was replaced while it was renamed to %q; both are kept", from, to)
+	}
 	return fsys.Remove(from)
 }
+
+// sourceOpenError is a copy that could not open its source.
+type sourceOpenError struct{ err error }
+
+func (e *sourceOpenError) Error() string { return e.err.Error() }
+func (e *sourceOpenError) Unwrap() error { return e.err }
+
+// copyMeta is which metadata a copy takes from its source.
+type copyMeta uint8
+
+const (
+	// copyFresh gives the copy a new file's mode under the umask.
+	copyFresh copyMeta = iota
+	// copyPreserve gives the copy the source's permissions and
+	// modification time, and its owner, group and extended attributes
+	// where the service may set them.
+	copyPreserve
+	// copyNoBroader gives the copy a new file's mode, less whatever the
+	// source denies others: it stands in for a link or rename, which
+	// would have kept the source's mode.
+	copyNoBroader
+)
 
 // copyAtomic copies src to the temp file tmp next to dst, syncs its data, and
 // publishes it at dst without replacing anything. It does not make dst's
@@ -108,20 +152,20 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 // was captured from, before and after the copy, and the copied bytes must
 // hash to want's digest when it has one; the returned identity carries the
 // digest of what was copied. It never touches an entry it did not create: an
-// occupied temp path fails the copy. preserve gives the copy the source's
-// permissions and modification time, and its owner, group and extended
-// attributes where the service may set them. staged, when set, receives the
+// occupied temp path fails the copy. meta says which metadata the copy
+// takes from the source. staged, when set, receives the
 // identity of the synced temp file and the open source and copy before it
 // is published, and made, when
 // set, the device and inode of the temp file as soon as it exists,
 // before anything is written to it; an error from either stops the copy.
-func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, preserve bool, made func(sysID string) error, staged func(id Identity, src, dst File) error) (Identity, error) {
+func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, meta copyMeta, made func(sysID string) error, staged func(id Identity, src, dst File) error) (Identity, error) {
+	preserve := meta == copyPreserve
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}
 	in, err := fsys.Open(src)
 	if err != nil {
-		return Identity{}, fmt.Errorf("open source %q: %w", src, err)
+		return Identity{}, &sourceOpenError{fmt.Errorf("open source %q: %w", src, err)}
 	}
 	defer func() { _ = in.Close() }()
 	unchanged := func() (fs.FileInfo, error) {
@@ -142,8 +186,12 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 	// A copy that takes its source's mode is owner-only until it has it, so
 	// no one the source denied can read the bytes while they are written.
 	perm := fs.FileMode(0o644)
-	if preserve {
+	switch meta {
+	case copyPreserve:
 		perm = 0o600
+	case copyNoBroader:
+		// Others get no access the source does not give them.
+		perm = perm&srcInfo.Mode().Perm() | 0o600
 	}
 	out, err := fsys.CreateExcl(tmp, perm)
 	if err != nil {
@@ -153,6 +201,16 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 	if err != nil {
 		_ = out.Close()
 		return Identity{}, fmt.Errorf("stat temp file %q: %w", tmp, err)
+	}
+	if meta == copyNoBroader && created.Mode().Perm()&0o070 != 0 && !sameGroup(srcInfo, created) && !takeGroup(out, srcInfo) {
+		// A setgid directory gave the copy another group than the source's,
+		// and the service may not give it the source's: the source's group
+		// bits say nothing about what that group may read.
+		if err := out.Chmod(created.Mode().Perm() &^ 0o070); err != nil {
+			_ = out.Close()
+			_ = fsys.Remove(tmp)
+			return Identity{}, fmt.Errorf("set mode of %q: %w", tmp, err)
+		}
 	}
 	closed, published := false, false
 	defer func() {
@@ -257,4 +315,14 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 		return Identity{}, fmt.Errorf("published copy %q: %w", dst, err)
 	}
 	return id, nil
+}
+
+// sameGroup reports whether both files are known to have one group.
+func sameGroup(a, b fs.FileInfo) bool {
+	sa, ok := a.Sys().(*syscall.Stat_t)
+	if !ok || sa == nil {
+		return false
+	}
+	sb, ok := b.Sys().(*syscall.Stat_t)
+	return ok && sb != nil && sa.Gid == sb.Gid
 }

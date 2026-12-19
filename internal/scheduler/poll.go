@@ -13,7 +13,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
-	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -138,7 +137,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 			now := s.nowFn().UTC()
 			// track follows one item: its job, created if nothing tracks it.
 			track := func(a mediaAdapter, known sqlc.DownloadJob) {
-				job, changed, err := s.trackJob(ctx, clientCfg, a, jobs.DetailsOf(known), item, now)
+				job, changed, err := s.trackJob(ctx, clientCfg, a, known, item, now)
 				if err != nil {
 					jobsUncertain = true
 					return
@@ -159,6 +158,11 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				track(adapterFor(domain.MediaType(job.MediaType), movieA, tvA), job)
 				continue
 			}
+			if mt, ok := categoryMediaType(item, entry); ok {
+				// The category selects the adapter without a TV title lookup.
+				track(adapterFor(mt, movieA, tvA), sqlc.DownloadJob{})
+				continue
+			}
 			if serr := tvA.ensureSeries(ctx); serr != nil {
 				jobsUncertain = true
 				continue
@@ -174,10 +178,10 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 	}
 
 	if queueChanged {
-		s.publishEvent(EventQueue, EventActionSync, s.movieQueue(ctx))
+		s.publishMovieQueue(ctx, EventActionSync)
 	}
 	if tvQueueChanged {
-		s.publishEvent(EventQueueUpdated, EventActionSync, s.ListTVQueue())
+		s.publishTVQueue(ctx, EventActionSync)
 	}
 }
 
@@ -209,7 +213,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
-	tvState, err := s.loadTVDecisionState(ctx, nil, nil)
+	tvState, err := s.loadTVLibraryState(ctx)
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
@@ -221,7 +225,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
-	imp, tvImp, err := s.buildPollImporters(ctx, mappings, settings)
+	imp, tvImp, err := s.buildPollImporters(ctx, mappings, settings, tvState.formats)
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
@@ -276,7 +280,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		p := &clientPoll{client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, res: &res}
 		// pollItem tracks an item and does what its job needs.
 		pollItem := func(a mediaAdapter, known sqlc.DownloadJob, item download.DownloadItem, now time.Time) {
-			job, changed, err := s.trackJob(ctx, clientCfg, a, jobs.DetailsOf(known), item, now)
+			job, changed, err := s.trackJob(ctx, clientCfg, a, known, item, now)
 			if err != nil {
 				jobsUncertain = true
 				pollErrors = append(pollErrors, err)
@@ -322,10 +326,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	}
 
 	if queueChanged {
-		s.publishEvent(EventQueue, EventActionSync, s.movieQueue(ctx))
+		s.publishMovieQueue(ctx, EventActionSync)
 	}
 	if tvQueueChanged {
-		s.publishEvent(EventQueueUpdated, EventActionSync, s.ListTVQueue())
+		s.publishTVQueue(ctx, EventActionSync)
 	}
 
 	pollLocked = false
@@ -342,22 +346,31 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 }
 
 type importerInputs struct {
-	roots       []string
+	// movieRoots are the movie root folders. The TV importer is given
+	// every root, allRoots, and counts each as a series root
+	// (importer.effectiveSeriesRootFolders), as before movie roots were
+	// told apart.
+	movieRoots  []string
+	allRoots    []string
 	mappings    []domain.RemotePathMapping
 	settings    loadedSettings
 	qDefs       map[int]domain.QualityDefinition
-	cfs         []domain.CustomFormat
+	cfs         map[domain.MediaType][]domain.CustomFormat
 	allowedDirs []string
 }
 
+// loadImporterInputs loads what importers of mediaTypes need: the custom
+// formats of those media only, so a movie format that cannot be read does
+// not stop a TV import or rename.
 func (s *Service) loadImporterInputs(
 	ctx context.Context,
 	mappings []domain.RemotePathMapping,
 	hasMappings bool,
 	settings loadedSettings,
 	hasSettings bool,
+	mediaTypes ...domain.MediaType,
 ) (importerInputs, error) {
-	roots, err := s.loadRootFolders(ctx)
+	allRoots, movieRoots, _, err := s.loadRootFolderLists(ctx)
 	if err != nil {
 		return importerInputs{}, err
 	}
@@ -377,12 +390,15 @@ func (s *Service) loadImporterInputs(
 	if err != nil {
 		return importerInputs{}, err
 	}
-	cfs, err := s.loadCustomFormats(ctx)
-	if err != nil {
-		return importerInputs{}, err
+	cfs := make(map[domain.MediaType][]domain.CustomFormat, len(mediaTypes))
+	for _, mt := range mediaTypes {
+		if cfs[mt], err = s.loadCustomFormatsByMediaType(ctx, mt); err != nil {
+			return importerInputs{}, err
+		}
 	}
 	return importerInputs{
-		roots:       roots,
+		movieRoots:  movieRoots,
+		allRoots:    allRoots,
 		mappings:    mappings,
 		settings:    settings,
 		qDefs:       qDefs,
@@ -399,15 +415,16 @@ func (s *Service) buildImporterWithInputs(inputs importerInputs, mediaType domai
 	if mediaType == domain.MediaTypeSeries {
 		cfg.HardlinkEnabled = inputs.settings.tvMediaManagement.hardlinkEnabled
 		cfg.RecycleBinPath = inputs.settings.tvMediaManagement.recycleBinPath
+		cfg.RootFolders = inputs.allRoots
 	} else {
 		cfg.HardlinkEnabled = inputs.settings.hardlinkEnabled
 		cfg.RecycleBinPath = inputs.settings.recycleBinPath
+		cfg.RootFolders = inputs.movieRoots
 	}
-	cfg.RootFolders = inputs.roots
 	cfg.AllowedDownloadDirs = inputs.allowedDirs
 	cfg.RemotePathMappings = inputs.mappings
 	cfg.NamingConfig = inputs.settings.naming
-	cfg.CustomFormats = inputs.cfs
+	cfg.CustomFormats = inputs.cfs[mediaType]
 	cfg.Clock = s.nowFn
 	if s.readinessAge > 0 {
 		cfg.ReadinessAge = s.readinessAge
@@ -419,18 +436,23 @@ func (s *Service) buildImporterWithInputs(inputs importerInputs, mediaType domai
 	return importer.New(s.store, s.prober, builder, cfg)
 }
 
+// buildPollImporters builds the poll's movie and TV importers. The series
+// custom formats are the ones the poll's TV state already loaded; only the
+// movie ones are read here.
 func (s *Service) buildPollImporters(
 	ctx context.Context,
 	mappings []domain.RemotePathMapping,
 	settings loadedSettings,
+	seriesFormats []domain.CustomFormat,
 ) (*importer.Importer, *importer.Importer, error) {
 	if s.customImporter != nil {
 		return s.customImporter, s.customImporter, nil
 	}
-	inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true)
+	inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true, domain.MediaTypeMovie)
 	if err != nil {
 		return nil, nil, err
 	}
+	inputs.cfs[domain.MediaTypeSeries] = seriesFormats
 	return s.buildImporterWithInputs(inputs, domain.MediaTypeMovie),
 		s.buildImporterWithInputs(inputs, domain.MediaTypeSeries),
 		nil
@@ -448,7 +470,7 @@ func (s *Service) buildImporterForMediaType(ctx context.Context, mediaType domai
 	if s.customImporter != nil {
 		return s.customImporter, nil
 	}
-	inputs, err := s.loadImporterInputs(ctx, nil, false, loadedSettings{}, false)
+	inputs, err := s.loadImporterInputs(ctx, nil, false, loadedSettings{}, false, mediaType)
 	if err != nil {
 		return nil, err
 	}
@@ -512,18 +534,28 @@ func collectClientCategories(client download.Client, entry downloadClientEntry) 
 	return out
 }
 
+// categoryMediaType places an item by the client's category, when the
+// client's categories tell movies from TV.
+func categoryMediaType(item download.DownloadItem, entry downloadClientEntry) (domain.MediaType, bool) {
+	cat := strings.TrimSpace(item.Category)
+	if cat == "" || strings.EqualFold(entry.tvCategory, entry.movieCategory) {
+		return "", false
+	}
+	if entry.tvCategory != "" && strings.EqualFold(cat, entry.tvCategory) {
+		return domain.MediaTypeSeries, true
+	}
+	if entry.movieCategory != "" && strings.EqualFold(cat, entry.movieCategory) {
+		return domain.MediaTypeMovie, true
+	}
+	return "", false
+}
+
 // untrackedMediaType places an item no job tracks: by the client's
 // category when it tells movies from TV, else by whether its title names a
 // series in the library.
 func untrackedMediaType(item download.DownloadItem, entry downloadClientEntry, series []domain.Series) domain.MediaType {
-	cat := strings.TrimSpace(item.Category)
-	if cat != "" && !strings.EqualFold(entry.tvCategory, entry.movieCategory) {
-		if entry.tvCategory != "" && strings.EqualFold(cat, entry.tvCategory) {
-			return domain.MediaTypeSeries
-		}
-		if entry.movieCategory != "" && strings.EqualFold(cat, entry.movieCategory) {
-			return domain.MediaTypeMovie
-		}
+	if mt, ok := categoryMediaType(item, entry); ok {
+		return mt
 	}
 	if len(series) > 0 && len(matchTitleToSeriesCandidates(item.Title, series)) > 0 {
 		return domain.MediaTypeSeries

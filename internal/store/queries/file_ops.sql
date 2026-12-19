@@ -1,8 +1,8 @@
 -- name: InsertFileOp :one
 INSERT INTO file_ops (
     group_id, seq, job_id, media_type, media_id, kind, place_mode,
-    src, dst, hold_path, recycle_to, roots, src_identity, dst_identity, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
+    src, dst, hold_path, recycle_to, roots, src_identity, dst_identity, ancillary, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
 RETURNING *;
 
 -- name: ListOpenFileOps :many
@@ -28,6 +28,19 @@ UPDATE file_ops SET dst_identity = ? WHERE id = ? AND status = 'intent';
 -- name: SetFileOpRecycleIdentity :execrows
 UPDATE file_ops SET recycle_identity = ? WHERE id = ? AND status = 'applied';
 
+-- name: ListOpenRecycleTargets :many
+-- Recycle targets of open ops of any group. The journal compares them
+-- with the names it chooses without case, as a bin on a case-insensitive
+-- filesystem has one entry for names that differ only in case.
+SELECT recycle_to FROM file_ops
+WHERE status IN ('intent', 'applied') AND recycle_to <> '';
+
+-- name: SetFileOpRecycleTarget :execrows
+-- Points a committed recycle at a new free name after another file took
+-- its target; the copy recorded for the old target no longer applies.
+UPDATE file_ops SET recycle_to = ?, recycle_identity = '{}'
+WHERE id = ? AND status = 'applied';
+
 -- name: MarkFileOpDone :execrows
 UPDATE file_ops SET status = 'done', finished_at = ?
 WHERE id = ? AND status = 'applied';
@@ -44,6 +57,10 @@ ORDER BY group_id, seq;
 -- name: CountOpenFileOpsForMedia :one
 SELECT COUNT(*) FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied');
+
+-- name: CountOpenFileOpsForJob :one
+SELECT COUNT(*) FROM file_ops
+WHERE job_id = ? AND status IN ('intent', 'applied');
 
 -- name: InsertFileOpLeftover :exec
 INSERT INTO file_op_leftovers (group_id, path, identity) VALUES (?, ?, ?);
@@ -68,21 +85,37 @@ ORDER BY f.id;
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
 
--- name: ListKeptByLegacyRecoveryForMedia :many
--- Every path recovery kept in a group where it kept a folder naming the
--- media's catalog folder as its keeper, and that keeper for the kept
--- folders: the folder the media's catalog row named when it was kept. The
--- journal's own folder removals name no keeper.
-SELECT f.src, f.kind, f.dst FROM file_ops f
-WHERE f.status = 'aborted' AND EXISTS (
-  SELECT 1 FROM file_ops k
-  WHERE k.group_id = f.group_id
-    AND k.media_type = sqlc.arg(media_type) AND k.media_id = sqlc.arg(media_id)
+-- name: ListOpenFileOpsUnordered :many
+-- Every open op, read through the open-ops index alone: unlike
+-- ListOpenFileOps it is not ordered, which would read the whole journal.
+SELECT * FROM file_ops
+WHERE status IN ('intent', 'applied');
+
+-- name: ListKeptByLegacyRecovery :many
+-- Every path recovery kept in a group where it kept a folder naming a
+-- catalog folder of the media type as its keeper, and that keeper for the
+-- kept folders: the folder the catalog row named when it was kept, with
+-- the media it was kept for. Any media's: two catalog rows may name one
+-- folder. The journal's own folder removals name no keeper.
+SELECT f.src, f.kind, f.dst, f.media_id FROM file_ops f
+WHERE f.status = 'aborted' AND f.group_id IN (
+  SELECT k.group_id FROM file_ops k
+  WHERE k.media_type = sqlc.arg(media_type)
     AND k.kind = 'remove_dir' AND k.status = 'aborted' AND k.dst <> ''
 )
-ORDER BY f.id;
+ORDER BY f.group_id, f.seq;
 
 -- name: ListCommittedPlacesForJob :many
 SELECT * FROM file_ops
 WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')
 ORDER BY id;
+
+-- name: ListFileOpLeftoversForMedia :many
+-- Files left by the committed groups of a media that placed a file.
+SELECT l.* FROM file_op_leftovers l
+WHERE l.group_id IN (
+  SELECT f.group_id FROM file_ops f
+  WHERE f.media_type = sqlc.arg(media_type) AND f.media_id = sqlc.arg(media_id)
+    AND f.kind = 'place' AND f.status IN ('applied', 'done')
+)
+ORDER BY l.group_id, l.path;

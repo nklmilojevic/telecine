@@ -22,6 +22,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/api/prowlarr"
 	"github.com/nklmilojevic/telecine/internal/api/sonarr"
+	"github.com/nklmilojevic/telecine/internal/api/sonarrqueue"
 	v3 "github.com/nklmilojevic/telecine/internal/api/v3"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/decision"
@@ -223,16 +224,40 @@ func loadAndOverrideConfig(opts serveOptions, lookupEnv func(string) (string, bo
 }
 
 func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (string, bool), init config.InitOverrides, readOnly bool) (config.Config, string, error) {
+	return loadAndOverrideConfigChecked(opts, lookupEnv, init, readOnly, nil)
+}
+
+// loadAndOverrideConfigChecked behaves like loadAndOverrideConfigWithInit;
+// unless readOnly, it calls check with the config the flags override,
+// before the config file is written, and returns its error.
+func loadAndOverrideConfigChecked(opts serveOptions, lookupEnv func(string) (string, bool), init config.InitOverrides, readOnly bool, check func(config.Config) error) (config.Config, string, error) {
 	configPath := resolveConfigPath(opts, lookupEnv)
-	load := config.LoadWithEnvAndInit
+	var cfg config.Config
+	var err error
 	if readOnly {
-		load = config.ReadWithEnv
+		cfg, err = config.ReadWithEnv(configPath, lookupEnv, init)
+	} else {
+		var checkOverridden func(config.Config) error
+		if check != nil {
+			checkOverridden = func(loaded config.Config) error { return check(applyServeFlags(loaded, opts)) }
+		}
+		cfg, err = config.LoadWithEnvAndInitChecked(configPath, lookupEnv, init, checkOverridden)
 	}
-	cfg, err := load(configPath, lookupEnv, init)
 	if err != nil {
 		return config.Config{}, "", err
 	}
+	cfg = applyServeFlags(cfg, opts)
 
+	if !readOnly {
+		if err := cfg.Validate(); err != nil {
+			return config.Config{}, "", err
+		}
+	}
+	return cfg, configPath, nil
+}
+
+// applyServeFlags overrides a loaded config with the serve flags set.
+func applyServeFlags(cfg config.Config, opts serveOptions) config.Config {
 	prevDefaultDB := filepath.Join(cfg.DataDir, "telecine.db")
 	if opts.dataDirSet {
 		cfg.DataDir = strings.TrimSpace(opts.dataDir)
@@ -246,13 +271,7 @@ func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (st
 	if opts.portSet {
 		cfg.Port = opts.port
 	}
-
-	if !readOnly {
-		if err := cfg.Validate(); err != nil {
-			return config.Config{}, "", err
-		}
-	}
-	return cfg, configPath, nil
+	return cfg
 }
 
 func parseLogLevel(raw string) slog.Level {
@@ -474,15 +493,20 @@ func recoverAtStartup(ctx context.Context, dataDir string, imp *importer.Importe
 		}
 		logger.Warn(msg, slog.String("path", p.Path), slog.String("reason", p.Reason))
 	}
+	// The settings recovery could not read are reported even when it
+	// fails: the fatal error does not carry them.
+	if r.RootsErr != nil {
+		logger.Warn("failed to list root folders for startup recovery", slog.Any("error", r.RootsErr))
+	}
+	if r.RecycleBinErr != nil {
+		logger.Warn("failed to read the recycle bin setting for startup recovery", slog.Any("error", r.RecycleBinErr))
+	}
 	if err != nil {
 		return fmt.Errorf("startup recovery: %w", err)
 	}
 	if r.RolledBack+r.RolledForward > 0 {
 		logger.Info("recovered interrupted file operations",
 			slog.Int("rolled_back", r.RolledBack), slog.Int("rolled_forward", r.RolledForward))
-	}
-	if r.RootsErr != nil {
-		logger.Warn("failed to list root folders for startup recovery", slog.Any("error", r.RootsErr))
 	}
 	if r.TempCleanupErr != nil {
 		logger.Warn("failed to clean stale temp files", slog.Any("error", r.TempCleanupErr))
@@ -650,58 +674,7 @@ func (a *tvCommandAdapter) ListTasks(_ context.Context) []sonarr.TaskResource {
 
 func (a *tvCommandAdapter) ListQueue(ctx context.Context) ([]sonarr.QueueEntry, error) {
 	a.svc.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
-	items := a.svc.ListTVQueue()
-	now := time.Now().UTC()
-	out := make([]sonarr.QueueEntry, 0, len(items))
-	for _, item := range items {
-		var added *time.Time
-		if !item.AddedAt.IsZero() {
-			t := item.AddedAt.UTC()
-			added = &t
-		}
-		var serPtr *int64
-		if item.SeriesID > 0 {
-			sid := item.SeriesID
-			serPtr = &sid
-		}
-		var epPtr *int64
-		if len(item.EpisodeIDs) > 0 {
-			eid := item.EpisodeIDs[0]
-			epPtr = &eid
-		}
-		var timeLeft *time.Duration
-		var estCompletion *time.Time
-		if item.TimeLeft != nil && *item.TimeLeft > 0 {
-			tl := *item.TimeLeft
-			timeLeft = &tl
-			est := now.Add(tl).UTC()
-			estCompletion = &est
-		}
-		out = append(out, sonarr.QueueEntry{
-			ID:                  item.QueueID,
-			DownloadClientID:    item.DownloadClientID,
-			Title:               item.Title,
-			Protocol:            item.Protocol,
-			Indexer:             item.Indexer,
-			OutputPath:          item.OutputPath,
-			Size:                item.Size,
-			SizeLeft:            item.SizeLeft,
-			TimeLeft:            timeLeft,
-			EstimatedCompletion: estCompletion,
-			Added:               added,
-			State:               item.State,
-			Status:              item.Status,
-			ClientStatus:        item.ClientStatus,
-			ClientStatusDetail:  item.ClientStatusDetail,
-			StatusMessages:      item.StatusMessages,
-			DownloadID:          item.ID,
-			SeriesID:            serPtr,
-			EpisodeID:           epPtr,
-			SeasonNumber:        item.SeasonNumber,
-			Quality:             item.Quality,
-		})
-	}
-	return out, nil
+	return sonarrqueue.Entries(a.svc.ListTVQueue(), time.Now().UTC()), nil
 }
 
 func (a *tvCommandAdapter) RemoveQueueItem(ctx context.Context, id int64, removeFromClient, blocklist bool) error {

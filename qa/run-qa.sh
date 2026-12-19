@@ -89,11 +89,8 @@ if [[ -z "${READY_LINE}" ]]; then
   exit 1
 fi
 
-READY_JSON="${READY_LINE#READY }"
-echo "[qa] Sandbox ready: ${READY_JSON}"
-
 export QA_CONTROL_URL="http://127.0.0.1:${CONTROL_PORT}"
-export QA_READY_JSON="${READY_JSON}"
+echo "[qa] Sandbox ready, control API at ${QA_CONTROL_URL}"
 export QA_TELECINE_BIN="${TELECINE_BIN}"
 export QA_DATA_DIR="${WORK_DIR}/config"
 

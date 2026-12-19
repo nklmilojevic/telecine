@@ -41,7 +41,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		return 0, fmt.Errorf("movie %d not found", movieID)
 	}
 
-	roots, err := s.loadRootFolders(ctx)
+	_, roots, seriesRoots, err := s.loadRootFolderLists(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -72,7 +72,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		}
 		movieDir = filepath.Join(baseRoot, builder.BuildFolderName(movie))
 	}
-	resolvedMovieDir, matchedRoot, err := importer.EnsureContainedInAny(roots, movieDir)
+	resolvedMovieDir, matchedRoot, err := importer.EnsureContainedInMovieRoots(roots, seriesRoots, movieDir)
 	if err != nil {
 		return 0, err
 	}
@@ -111,7 +111,8 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 
 		mf, convErr := movieFileFromSQLC(row)
 		if convErr != nil {
-			return renamed, convErr
+			failure = convErr
+			break
 		}
 
 		currentPath := strings.TrimSpace(mf.Path)
@@ -120,7 +121,15 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		}
 		resolvedCurrent, cerr := importer.EnsureContained(matchedRoot, currentPath)
 		if cerr != nil {
-			return renamed, cerr
+			failure = cerr
+			break
+		}
+		// The file may be in a series root below the movie's folder: it
+		// is classified, as its folder and its destination are, so it is
+		// never moved out of that root.
+		if _, _, cerr := importer.EnsureContainedInMovieRoots(roots, seriesRoots, resolvedCurrent); cerr != nil {
+			failure = cerr
+			break
 		}
 
 		var matchedCFs []domain.CustomFormat
@@ -144,33 +153,43 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		movieForBuild := movie
 		movieForBuild.Path = resolvedMovieDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
+		subs, conflict, linked, dependent, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
-			return renamed, serr
+			failure = serr
+			break
 		}
 		budget := nameBudget(ext, subs)
-		rawDest := builder.BuildFilePath(movieForBuild, mf, budget, matchedCFs)
-		if strings.TrimSpace(rawDest) == "" {
-			continue
-		}
-		rawDest, derr := withExtension(rawDest, budget, ext)
+		// The movie's folder is always in the path: a name with no room
+		// left beside its subtitles is the file name withExtension finds
+		// empty.
+		rawDest, derr := withExtension(builder.BuildFilePath(movieForBuild, mf, budget, matchedCFs), budget, ext)
 		if derr != nil {
-			return renamed, derr
+			failure = derr
+			break
 		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
-			return renamed, derr
+			failure = derr
+			break
+		}
+		// Naming may put the file in a series root below the movie's
+		// folder: the file is classified, as its folder was.
+		if _, _, derr := importer.EnsureContainedInMovieRoots(roots, seriesRoots, resolvedDest); derr != nil {
+			failure = derr
+			break
 		}
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
-		if conflict != nil {
-			return renamed, conflict
+		if conflict := renameConflict(resolvedCurrent, resolvedDest, conflict, linked, dependent); conflict != nil {
+			failure = conflict
+			break
 		}
 
 		rel, err := filepath.Rel(resolvedMovieDir, resolvedDest)
 		if err != nil {
-			return renamed, err
+			failure = err
+			break
 		}
 		oldRel := mf.RelativePath
 		mf.Path = resolvedDest
@@ -420,7 +439,8 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 
 		ef, convErr := episodeFileFromSQLC(row)
 		if convErr != nil {
-			return renamed, convErr
+			failure = convErr
+			break
 		}
 		linkedEps := epsByFileID[ef.ID]
 		if len(linkedEps) == 0 {
@@ -433,7 +453,8 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		}
 		resolvedCurrent, cerr := importer.EnsureContained(matchedRoot, currentPath)
 		if cerr != nil {
-			return renamed, cerr
+			failure = cerr
+			break
 		}
 
 		var matchedCFs []domain.CustomFormat
@@ -456,33 +477,43 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		seriesForBuild := series
 		seriesForBuild.Path = resolvedSeriesDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
+		subs, conflict, linked, dependent, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
-			return renamed, serr
+			failure = serr
+			break
 		}
 		budget := nameBudget(ext, subs)
 		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
+			if budget != ext && strings.TrimSpace(tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, ext, matchedCFs)) != "" {
+				// The name fits the video, not its longest subtitle.
+				failure = fmt.Errorf("the naming format leaves no room for %q's name beside its subtitles", resolvedCurrent)
+				break
+			}
 			continue
 		}
 		rawDest, derr := withExtension(rawDest, budget, ext)
 		if derr != nil {
-			return renamed, derr
+			failure = derr
+			break
 		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
-			return renamed, derr
+			failure = derr
+			break
 		}
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
-		if conflict != nil {
-			return renamed, conflict
+		if conflict := renameConflict(resolvedCurrent, resolvedDest, conflict, linked, dependent); conflict != nil {
+			failure = conflict
+			break
 		}
 
 		rel, err := filepath.Rel(resolvedSeriesDir, resolvedDest)
 		if err != nil {
-			return renamed, err
+			failure = err
+			break
 		}
 		oldRel := ef.RelativePath
 		ef.Path = resolvedDest
@@ -570,7 +601,8 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 			break
 		}
 	}
-	// Notifiers may be slow; nothing below changes files.
+	// Notifiers may be slow; nothing below changes files. A failure above
+	// still tells of the renames committed before it.
 	lock.Unlock()
 
 	if renamed > 0 {

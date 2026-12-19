@@ -309,6 +309,57 @@ func TestAMoveCopiesWhenTheFilesystemCannotHardLink(t *testing.T) {
 	})
 }
 
+// A link the filesystem cannot make (no hard links, or the source has the
+// most it allows) is replaced by a copy, which places the whole video. The
+// placement is checked again as a copy before that copy starts, so one the
+// destination has no room for is blocked: nothing is placed and the source
+// stays.
+func TestAFallbackCopyIsCheckedAsACopyBeforeItStarts(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EMLINK} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			env := setupTestEnv(t)
+			imp := newTestImporter(env, func(cfg *importer.Config) {
+				cfg.FS = hookfs.New(func(op, from, to string) error {
+					if op == "link" {
+						return &os.LinkError{Op: op, Old: from, New: to, Err: errno}
+					}
+					return nil
+				})
+			})
+			src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+			generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+			noRoom := errors.New("no room for a copy")
+			var checked []importer.TransferMode
+			res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+				DownloadID: "dl-1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP",
+				SourcePath: filepath.Dir(src), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeHardlink,
+				CheckPlacement: func(_ context.Context, p importer.Placement) error {
+					checked = append(checked, p.Mode)
+					if p.Mode == importer.TransferModeCopy {
+						return noRoom
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, noRoom) {
+				t.Fatalf("import = %v, want the copy's placement refused", err)
+			}
+			if len(checked) != 2 || checked[0] != importer.TransferModeHardlink || checked[1] != importer.TransferModeCopy {
+				t.Fatalf("placements checked = %v, want the link, then the copy", checked)
+			}
+			if res == nil || res.TrackedDownload == nil || res.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
+				t.Fatalf("result = %+v, want the import blocked", res)
+			}
+			if _, err := os.Lstat(src); err != nil {
+				t.Fatalf("source: %v", err)
+			}
+			if entries, err := os.ReadDir(env.movie.Path); err != nil || len(entries) != 0 {
+				t.Fatalf("movie folder = %v, %v; want it readable and empty", entries, err)
+			}
+		})
+	}
+}
+
 func TestARetryOfAPreJournalHardLinkImportIsAlreadyImported(t *testing.T) {
 	env := setupTestEnv(t)
 	imp := newTestImporter(env)
@@ -336,6 +387,8 @@ type syncSpy struct {
 	fsjournal.FS
 	mu     sync.Mutex
 	synced []string
+	// onSync, when set, runs as each directory is synced.
+	onSync func(dir string)
 }
 
 type syncSpyDir struct {
@@ -381,7 +434,11 @@ func (d syncSpyDir) Rename(o string, nd fsjournal.Dir, n string) error {
 func (d syncSpyDir) Sync() error {
 	d.s.mu.Lock()
 	d.s.synced = append(d.s.synced, d.Name())
+	onSync := d.s.onSync
 	d.s.mu.Unlock()
+	if onSync != nil {
+		onSync(d.Name())
+	}
 	return d.Dir.Sync()
 }
 
@@ -396,13 +453,32 @@ func TestARecycleBinCreatedForAnUpgradeIsDurable(t *testing.T) {
 	imp := newTestImporter(env, func(cfg *importer.Config) { cfg.RecycleBinPath = bin; cfg.FS = spy })
 	old := filepath.Join(env.downloadDir, "A", "Arrival.2016.720p.WEB-DL.x264-OLD.mkv")
 	generateTestVideo(t, old, 2, env.now.Add(-time.Minute))
-	importOnce(t, imp, env, "dl-old", filepath.Dir(old), importer.TransferModeCopy)
+	first := importOnce(t, imp, env, "dl-old", filepath.Dir(old), importer.TransferModeCopy)
+	// Each directory naming the bin is synced while the catalog still names
+	// the old file: before the upgrade's commit, which may depend on it.
+	// A sync counts only once the directory names the child created in it.
+	beforeCommit := make(map[string]bool)
+	child := map[string]string{base: filepath.Join(base, "new"), filepath.Join(base, "new"): bin}
+	spy.onSync = func(dir string) {
+		created, ok := child[dir]
+		if !ok || beforeCommit[dir] {
+			return
+		}
+		if info, err := os.Lstat(created); err != nil || !info.IsDir() {
+			return
+		}
+		rows, err := env.store.ReadQueries().ListMovieFilesByMovie(context.Background(), env.movie.ID)
+		beforeCommit[dir] = err == nil && len(rows) == 1 && rows[0].ID == first.MovieFile.ID
+	}
 	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
 	generateTestVideo(t, next, 3, env.now.Add(-time.Minute))
 	importOnce(t, imp, env, "dl-new", filepath.Dir(next), importer.TransferModeCopy)
 	for _, dir := range []string{base, filepath.Join(base, "new")} {
 		if !slices.Contains(spy.synced, dir) {
 			t.Errorf("%q, which names a directory created for the bin, was never synced", dir)
+		}
+		if !beforeCommit[dir] {
+			t.Errorf("%q, which names a directory created for the bin, was not synced before the upgrade committed", dir)
 		}
 	}
 }
@@ -597,7 +673,13 @@ func TestADownloadRewrittenInPlaceIsNotTakenAsImported(t *testing.T) {
 	if res != nil && res.AlreadyImported {
 		t.Fatal("a download rewritten in place was taken as already imported")
 	}
-	_ = err
+	// The rewritten download is imported afresh, with its new bytes.
+	if err != nil || res == nil || res.DestinationPath == "" {
+		t.Fatalf("import of the rewritten download = %+v, %v", res, err)
+	}
+	if !bytes.Equal(readFile(t, res.DestinationPath), data) {
+		t.Fatal("the library does not hold the rewritten download's bytes")
+	}
 }
 
 func TestARetryOfADownloadUpgradedAfterARenameIsAlreadyImported(t *testing.T) {
@@ -661,7 +743,9 @@ func generateLargeShortVideo(t *testing.T, outPath string, mtime time.Time) {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=1920x1080:rate=24",
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=1920x1080:rate=24",
 		"-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", "-f", "matroska", outPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("ffmpeg %q: %v\n%s", outPath, err, out)
@@ -715,7 +799,9 @@ func TestAMoveLeavesARejectedVideoAndItsRetryRecognisesTheImport(t *testing.T) {
 				t.Fatal("the move changed the rejected video")
 			}
 			if tc.replaced {
-				if err := os.Remove(bonus); err != nil {
+				// The original stays allocated outside the download, so
+				// the replacement cannot reuse its inode.
+				if err := os.Rename(bonus, filepath.Join(env.downloadDir, "original-bonus.mkv")); err != nil {
 					t.Fatal(err)
 				}
 				generateLargeShortVideo(t, bonus, env.now.Add(-time.Minute))
@@ -805,6 +891,9 @@ func TestAnUpgradeRecyclesIntoABinThatIsASymlink(t *testing.T) {
 	if len(res.RecycledFiles) != 1 {
 		t.Fatalf("recycled = %v", res.RecycledFiles)
 	}
+	if resolved, err := filepath.EvalSymlinks(res.RecycledFiles[0]); err != nil || !hookfs.Under(resolved, target) {
+		t.Fatalf("recycled to %q (%v); want it below the bin's target %q", res.RecycledFiles[0], err, target)
+	}
 	if !bytes.Equal(readFile(t, res.RecycledFiles[0]), readFile(t, old)) {
 		t.Fatal("the recycled file is not the old release")
 	}
@@ -847,8 +936,8 @@ func TestAMoveImportsPastAnUnreadableSidecarAndItsRetryKeepsTheDownload(t *testi
 	// The sidecar it could not read is not proven to be the job's, so the
 	// retry does not take the download for an import the client may delete.
 	retry, err := newTestImporter(env).ImportDownload(context.Background(), req)
-	if retry != nil && retry.AlreadyImported {
-		t.Fatalf("retry = %+v, %v; want the download kept", retry, err)
+	if (retry != nil && retry.AlreadyImported) || !errors.Is(err, importer.ErrNoVideoFiles) {
+		t.Fatalf("retry = %+v, %v; want it blocked with only the unreadable sidecar left", retry, err)
 	}
 	if _, err := os.Lstat(nfo); err != nil {
 		t.Fatalf("the unreadable sidecar: %v", err)

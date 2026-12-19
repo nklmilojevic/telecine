@@ -118,8 +118,8 @@ func (c *Crasher) Release() {
 	}
 }
 
-// sourceHoldDigest is the per-run part of a source hold's name: it covers
-// the held file's inode.
+// sourceHoldDigest is the per-run part of a journal hold's name: it comes
+// from the group ID and the operation's sequence number.
 var sourceHoldDigest = regexp.MustCompile(`\.telecine-source-[0-9a-f]{16}`)
 
 // tempNameDigest is the random part of a journal temp file's name.
@@ -220,17 +220,28 @@ func (c *Crasher) CommitHook() {
 	c.Step(StepCommit, transactionCaller())
 }
 
+// transactionCaller names the first function outside the store, the
+// harness and database/sql. A transaction the harness opens itself has
+// none: it is named by the innermost harness function instead.
 func transactionCaller() string {
-	pcs := make([]uintptr, 32)
+	pcs := make([]uintptr, 64)
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs)])
+	harness := ""
 	for {
 		f, more := frames.Next()
 		name := f.Function
-		if !strings.Contains(name, "/internal/store.") && !strings.Contains(name, "/internal/crashtest.") && !strings.HasPrefix(name, "database/sql.") {
+		switch {
+		case strings.Contains(name, "/internal/crashtest."):
+			if harness == "" {
+				harness = name[strings.LastIndex(name, "/")+1:]
+			}
+		case strings.HasPrefix(name, "runtime.") || strings.HasPrefix(name, "testing."):
+			return harness
+		case !strings.Contains(name, "/internal/store.") && !strings.HasPrefix(name, "database/sql."):
 			return name[strings.LastIndex(name, "/")+1:]
 		}
 		if !more {
-			return ""
+			return harness
 		}
 	}
 }

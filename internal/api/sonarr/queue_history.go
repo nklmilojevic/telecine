@@ -17,6 +17,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -232,7 +233,13 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "Queue item not found", s.redactor)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		status := http.StatusInternalServerError
+		if download.RemovalRefused(err) {
+			// The client keeps the item: the user resolves that there, or
+			// asks again once it is ready.
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error(), s.redactor)
 		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})
@@ -854,8 +861,11 @@ func (e *defaultTVCommandExecutor) EnqueueCommand(ctx context.Context, name stri
 	return sqlcCommandToResource(created), nil
 }
 
+// ListCommands returns the newest 100 commands and every queued or running
+// one, however old, newest first, so a caller can tell when nothing is
+// left to run.
 func (e *defaultTVCommandExecutor) ListCommands(ctx context.Context) ([]CommandResource, error) {
-	rows, err := e.s.store.ReadQueries().ListCommands(ctx, sqlc.ListCommandsParams{Limit: 100, Offset: 0})
+	rows, err := e.s.store.ReadQueries().ListRecentAndActiveCommands(ctx, 100)
 	if err != nil {
 		return nil, err
 	}

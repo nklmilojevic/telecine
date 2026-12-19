@@ -77,7 +77,7 @@ func TestGroupRefusesPathsOutsideItsRoots(t *testing.T) {
 	e := newRealEnv(t)
 	j := confinedJournal(e)
 	src := e.write("downloads/movie.mkv", "release")
-	for _, dst := range []string{e.path("outside/movie.mkv"), e.path("library/../outside/movie.mkv"), e.path("library2/movie.mkv")} {
+	for _, dst := range []string{e.path("outside/movie.mkv"), e.path("library2/movie.mkv")} {
 		g := beginWith(e, j)
 		g.Place(src, dst, fsjournal.PlaceCopy)
 		if err := g.Intend(context.Background()); !errors.Is(err, fsjournal.ErrOutsideRoots) {
@@ -86,6 +86,17 @@ func TestGroupRefusesPathsOutsideItsRoots(t *testing.T) {
 		if _, err := g.Close(context.Background()); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Unclean, the path names a directory under a root until ".." is
+	// resolved; the group refuses it before it is cleaned.
+	traversal := e.path("library") + "/../outside/movie.mkv"
+	g := beginWith(e, j)
+	g.Place(src, traversal, fsjournal.PlaceCopy)
+	if err := g.Intend(context.Background()); err == nil || errors.Is(err, fsjournal.ErrOutsideRoots) || !strings.Contains(err.Error(), `contains ".."`) {
+		t.Fatalf("intend with destination %q = %v, want the \"..\" refusal", traversal, err)
+	}
+	if _, err := g.Close(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	if got := names(t, e.path("outside")); len(got) != 0 {
 		t.Fatalf("wrote outside the roots: %v", got)
@@ -111,6 +122,32 @@ func TestPlaceNeverWritesThroughASymlinkedDirectory(t *testing.T) {
 	if got := names(t, e.path("outside")); len(got) != 0 {
 		t.Fatalf("wrote through the symlink: %v", got)
 	}
+}
+
+func TestPlaceRefusesADestinationParentSwappedForASymlinkAfterIntend(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	if err := os.Mkdir(e.path("library/Movie"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	g := beginWith(e, j)
+	g.Place(src, e.path("library/Movie/Movie.mkv"), fsjournal.PlaceCopy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatalf("intend: %v", err)
+	}
+	swapForSymlink(t, e.path("library/Movie"), e.path("outside"))
+	if err := g.Apply(ctx); !errors.Is(err, fsjournal.ErrSymlinkInPath) {
+		t.Fatalf("apply = %v, want ErrSymlinkInPath", err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := names(t, e.path("outside")); len(got) != 0 {
+		t.Fatalf("wrote through the symlink: %v", got)
+	}
+	assertContent(t, src, "release")
 }
 
 func TestFinishKeepsASourceWhoseParentWasSwappedForASymlink(t *testing.T) {
@@ -326,9 +363,9 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
 	dir := filepath.Dir(e.write("library/Movie/Movie.mkv", "movie"))
-	writeTemp := func(content string) string {
+	writeTemp := func(g *fsjournal.Group, content string) string {
 		t.Helper()
-		f, tmp, err := e.j.CreateTemp(dir, "Movie.en.srt")
+		f, tmp, err := g.CreateTemp(dir, "Movie.en.srt")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +386,7 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 
 	dst := filepath.Join(dir, "Movie.en.srt")
 	g := e.begin()
-	g.Rename(writeTemp("first"), dst)
+	g.Rename(writeTemp(g, "first"), dst)
 	e.applyAndCommit(g)
 	if _, err := g.Finish(ctx); err != nil {
 		t.Fatal(err)
@@ -358,7 +395,7 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 
 	// Replacing it retires the old subtitle once the new one is in place.
 	g = e.begin()
-	g.Rename(writeTemp("second"), dst)
+	g.Rename(writeTemp(g, "second"), dst)
 	g.Retire(dst, dst)
 	e.applyAndCommit(g)
 	if _, err := g.Finish(ctx); err != nil {
@@ -366,9 +403,9 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 	}
 	assertContent(t, dst, "second")
 
-	// An unpublished write is swept.
+	// A write a rolled-back group was to publish goes with the rollback.
 	g = e.begin()
-	tmp := writeTemp("third")
+	tmp := writeTemp(g, "third")
 	g.Rename(tmp, dst)
 	g.Retire(dst, dst)
 	if err := g.Intend(ctx); err != nil {
@@ -381,19 +418,27 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertContent(t, dst, "second")
-	assertContent(t, tmp, "third")
+	assertMissing(t, tmp)
+
+	// A write no group named is swept.
+	g = e.begin()
+	unnamed := writeTemp(g, "fourth")
+	if _, _, err := g.CreateTemp(filepath.Dir(e.root), "x"); !errors.Is(err, fsjournal.ErrOutsideRoots) {
+		t.Fatalf("temp outside the roots = %v", err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, unnamed, "fourth")
 	e.lock.Unlock()
 	if _, err := e.j.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertMissing(t, tmp)
+	assertMissing(t, unnamed)
 	if got := names(t, dir); !slices.Equal(got, []string{"Movie.en.srt", "Movie.mkv"}) {
 		t.Fatalf("movie dir = %v", got)
 	}
 
-	if _, _, err := e.j.CreateTemp(filepath.Dir(e.root), "x"); !errors.Is(err, fsjournal.ErrOutsideRoots) {
-		t.Fatalf("temp outside the roots = %v", err)
-	}
 }
 
 func TestSettleFinishesAGroupACrashLeftCommitted(t *testing.T) {
@@ -592,4 +637,62 @@ func TestRecoveryReplaysOtherGroupsWhenOnesRecordedRootResolvesElsewhere(t *test
 		t.Fatalf("ops = %s, want only the moved root's retirement pending", got)
 	}
 	assertMissing(t, otherOld)
+}
+
+// A file whose own name ends in the temp suffix, renamed by an ordinary
+// rename, is not a temp the group made: a rollback puts it back and keeps
+// it. Only a temp the group created for that rename goes with the rollback.
+func TestARolledBackRenameKeepsASourceNamedLikeATemp(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("library/Movie/Movie"+fsjournal.TempFileSuffix, "catalogued")
+	g := e.begin()
+	g.Rename(src, e.path("library/Movie/Movie.mkv"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, src, "catalogued")
+	assertMissing(t, e.path("library/Movie/Movie.mkv"))
+}
+
+// A rollback removes the temp it was to publish only while that file is
+// the one it recorded: another file at the name is left as it is.
+func TestARolledBackPublicationKeepsAnotherFileAtItsTempName(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	dir := filepath.Dir(e.write("library/Movie/Movie.mkv", "movie"))
+	dst := filepath.Join(dir, "Movie.en.srt")
+	g := e.begin()
+	f, tmp, err := g.CreateTemp(dir, "Movie.en.srt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("downloaded")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	g.Rename(tmp, dst)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Another file takes the temp's name before anything is applied.
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmp, []byte("someone else's, longer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, tmp, "someone else's, longer")
+	assertMissing(t, dst)
 }

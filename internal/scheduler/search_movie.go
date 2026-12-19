@@ -3,14 +3,19 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/indexer"
+	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -45,10 +50,22 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 	proxyTags := buildProxyTagSet(proxies)
 
 	grabbed := 0
+	freeSpace := make(map[string]cachedFreeSpaceResult)
+	// errs are the batch's: a movie's room, or a grab the client accepted
+	// that could not be recorded. Each movie is searched once however often
+	// the batch names it, so one whose accepted grab was not recorded is
+	// not searched again before a poll tracks it.
+	var errs []error
+	searched := make(map[int64]bool, len(movieIDs))
 	for _, movieID := range movieIDs {
+		if searched[movieID] {
+			continue
+		}
+		searched[movieID] = true
 		movie, ok := state.movieByID[movieID]
 		if !ok {
-			return grabbed, fmt.Errorf("movie %d not found", movieID)
+			// The batch stops here; what it found before goes with it.
+			return grabbed, errors.Join(append(errs, fmt.Errorf("movie %d not found", movieID))...)
 		}
 
 		var matchingIdx []domain.IndexerConfig
@@ -97,7 +114,16 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			mfCopy := mf
 			evalCtx.ExistingFile = &mfCopy
 		}
-		evalCtx.Queue = queuedMovieReleases(s.movieQueue(ctx), state.movieByID)
+		queue, qerr := s.movieQueue(ctx)
+		if qerr != nil {
+			return grabbed, errors.Join(append(errs, qerr)...)
+		}
+		evalCtx.Queue = queuedMovieReleases(queue, state.movieByID)
+		if ferr := s.setMovieFreeSpace(ctx, &evalCtx, movie, state.settings.naming, freeSpace); ferr != nil {
+			// The space of one movie's folder is not another's.
+			errs = append(errs, ferr)
+			continue
+		}
 
 		decisions := s.engine.Evaluate(releases, evalCtx)
 		ranked := decision.PrioritizeWithContext(decisions, evalCtx)
@@ -108,38 +134,16 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			if _, gerr := s.GrabRelease(ctx, *d.Candidate.Movie, d.Candidate.Release); gerr == nil {
 				grabbed++
 				break
+			} else if errors.Is(gerr, errGrabNotRecorded) {
+				// The client has this release: no other is tried, and the
+				// batch says it was not recorded.
+				errs = append(errs, fmt.Errorf("movie %d: %w", movie.ID, gerr))
+				break
 			}
 		}
 	}
 
-	return grabbed, nil
-}
-
-func (s *Service) groupReleasesByMovie(releases []domain.ReleaseInfo, evalCtx decision.EvalContext) (map[int64][]domain.ReleaseInfo, error) {
-	grouped := make(map[int64][]domain.ReleaseInfo)
-	for _, rel := range releases {
-		parsed := parser.ParseMovieTitle(rel.Title)
-		var parsedVal domain.ParsedMovieInfo
-		if parsed != nil {
-			parsedVal = *parsed
-		} else {
-			parsedVal = domain.ParsedMovieInfo{
-				ReleaseTitle: rel.Title,
-				Quality:      parser.ParseQuality(rel.Title),
-				Languages:    parser.ParseLanguages(rel.Title),
-			}
-		}
-
-		movie, err := matchReleaseToLibraryMovie(parsedVal, rel, evalCtx)
-		if err != nil {
-			return nil, err
-		}
-		if movie == nil {
-			continue
-		}
-		grouped[movie.ID] = append(grouped[movie.ID], rel)
-	}
-	return grouped, nil
+	return grabbed, errors.Join(errs...)
 }
 
 func matchReleaseToLibraryMovie(parsed domain.ParsedMovieInfo, release domain.ReleaseInfo, ctx decision.EvalContext) (*domain.Movie, error) {
@@ -232,4 +236,68 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+// setMovieFreeSpace gives a movie's evaluation the free space where its
+// file would be placed, so a release that would not fit is rejected, as
+// for TV. A free space that cannot be measured stops the movie's grabs.
+// The place is the folder naming puts the file in, below the movie's folder
+// as the import builds it when none is stored, as the import measures it;
+// when that folder depends on the release (its quality, group or edition,
+// say), no grab-time check is made and the import's placement check
+// decides.
+func (s *Service) setMovieFreeSpace(ctx context.Context, evalCtx *decision.EvalContext, movie domain.Movie, naming organizer.NamingConfig, cache map[string]cachedFreeSpaceResult) error {
+	if evalCtx.MediaManagement.SkipFreeSpaceCheckWhenImporting {
+		return nil
+	}
+	if r := evalCtx.MediaManagement.MinimumFreeSpaceWhenImporting; r > math.MaxInt64/(1024*1024) {
+		return fmt.Errorf("%w: movie %q: import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, movie.Title, r)
+	}
+	// Only a movie with neither a folder nor a root falls back to the
+	// first movie root, as the import does.
+	var roots []string
+	if strings.TrimSpace(movie.Path) == "" && strings.TrimSpace(movie.RootFolderPath) == "" {
+		_, movieRoots, _, err := s.loadRootFolderLists(ctx)
+		if err != nil {
+			return fmt.Errorf("measure available disk space for movie %q: %w", movie.Title, err)
+		}
+		roots = movieRoots
+	}
+	movie.Path = importer.MovieFolderPath(organizer.NewBuilder(naming), movie, roots)
+	if movie.Path == "" {
+		return fmt.Errorf("measure available disk space for movie %q: destination path is empty", movie.Title)
+	}
+	target, known := movieFileFolder(movie, naming)
+	if !known {
+		return nil
+	}
+	// A folder not made yet is measured on its nearest existing ancestor;
+	// one that cannot be looked up is not measured at all.
+	key, _, err := resolveExistingPath(target)
+	if err != nil {
+		return fmt.Errorf("measure available disk space for movie %q: %w", movie.Title, err)
+	}
+	res, ok := cache[key]
+	if !ok {
+		res.avail, res.err = s.measureAvailableSpaceForPath(key)
+		cache[key] = res
+	}
+	if res.err != nil {
+		return res.err
+	}
+	avail := res.avail
+	evalCtx.FreeSpaceBytes = &avail
+	return nil
+}
+
+// movieFileFolder is the folder naming puts a file of movie in, rendered
+// as the importer renders it, and whether it is known before the release
+// is: no folder segment of the naming format holds a token of the file
+// (organizer.Builder.FileFolderIsReleaseIndependent).
+func movieFileFolder(movie domain.Movie, naming organizer.NamingConfig) (string, bool) {
+	b := organizer.NewBuilder(naming)
+	if !b.FileFolderIsReleaseIndependent(movie) {
+		return "", false
+	}
+	return filepath.Dir(b.BuildFilePath(movie, domain.MovieFile{SceneName: "a"}, ".mkv", nil)), true
 }

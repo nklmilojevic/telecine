@@ -316,3 +316,143 @@ func TestCountKeptUnknownGeneration(t *testing.T) {
 		t.Fatalf("kept = %d, %v; want 1", n, err)
 	}
 }
+
+// A transition whose commit fails returns no job: what the transaction
+// read is not on disk.
+func TestADurableTransitionWhoseCommitFailsReturnsNoJob(t *testing.T) {
+	st := openStore(t)
+	j := create(t, st, grab("ABC"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st.SetCommitHook(cancel)
+	got, err := TransitionDurable(ctx, st, j.ID, domain.DownloadJobListed, gen1, now)
+	st.SetCommitHook(nil)
+	if err == nil {
+		t.Fatal("the commit did not fail")
+	}
+	if got != (sqlc.DownloadJob{}) {
+		t.Fatalf("a failed commit returned %+v", got)
+	}
+	stored, err := st.ReadQueries().GetDownloadJob(context.Background(), j.ID)
+	if err != nil || stored.State != string(domain.DownloadJobGrabbed) || stored.Generation != "" {
+		t.Fatalf("stored job %+v, %v; want it unchanged", stored, err)
+	}
+}
+
+// A recorded plan is evidence on its own: an import stopped before its
+// first file operation still read the download.
+func TestAPlanAloneKeepsAFailedOrBlockedDownload(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	plan := func(id int64) {
+		t.Helper()
+		if err := SetPlan(ctx, st.WriteQueries(), id, `{"videos":{"/dl/a.mkv":[1]}}`, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := create(t, st, New{
+		ClientID: 1, DownloadID: "ABC", Generation: gen1, Origin: domain.DownloadJobOriginExternal,
+		MediaType: domain.MediaTypeMovie, State: domain.DownloadJobCompleted, AddedAt: now,
+	})
+	failed := create(t, st, New{
+		ClientID: 1, DownloadID: "ABC", Generation: gen2, Origin: domain.DownloadJobOriginExternal,
+		MediaType: domain.MediaTypeMovie, State: domain.DownloadJobFailed, AddedAt: now,
+	})
+	plan(first.ID)
+	if _, err := TransitionDurable(ctx, st, failed.ID, domain.DownloadJobFailedCleanup, gen2, now); !errors.Is(err, ErrImportedFrom) {
+		t.Fatalf("cleanup of a download whose import recorded a plan: %v, want ErrImportedFrom", err)
+	}
+	blocked := create(t, st, New{
+		ClientID: 1, DownloadID: "B", Generation: gen1, Origin: domain.DownloadJobOriginExternal,
+		MediaType: domain.MediaTypeMovie, State: domain.DownloadJobCompleted, AddedAt: now,
+	})
+	blocked = step(t, st, blocked.ID, domain.DownloadJobImportFailed, gen1)
+	plan(blocked.ID)
+	if _, err := TransitionDurable(ctx, st, blocked.ID, domain.DownloadJobClientResumed, gen1, now); !errors.Is(err, ErrImportedFrom) {
+		t.Fatalf("resuming a job whose import recorded a plan: %v, want ErrImportedFrom", err)
+	}
+	if got, err := st.ReadQueries().GetDownloadJob(ctx, blocked.ID); err != nil || got.State != string(domain.DownloadJobImportBlocked) {
+		t.Fatalf("job after the refused resume: %+v, %v; want it still import_blocked", got, err)
+	}
+}
+
+// A job that failed before the client named a generation is the item's
+// only while it still names none.
+func TestAFailedUnboundJobIsNotTheItemOnceItHasAGeneration(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	failed := create(t, st, New{
+		ClientID: 1, DownloadID: "NZB", Origin: domain.DownloadJobOriginExternal,
+		MediaType: domain.MediaTypeMovie, State: domain.DownloadJobFailed, AddedAt: now,
+	})
+	if j, err := Find(ctx, st.ReadQueries(), 1, "NZB", ""); err != nil || j.ID != failed.ID {
+		t.Fatalf("no generation: %+v, %v; want the failed job", j, err)
+	}
+	if _, err := Find(ctx, st.ReadQueries(), 1, "NZB", gen1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("a known generation matched the failed unbound job: %v", err)
+	}
+	// A legacy import from before the failed job is not the item either:
+	// the item gets its own job.
+	legacy := insertLegacy(t, st, "OLD")
+	create(t, st, New{
+		ClientID: 1, DownloadID: "OLD", Origin: domain.DownloadJobOriginExternal,
+		MediaType: domain.MediaTypeMovie, State: domain.DownloadJobFailed, AddedAt: now,
+	})
+	if j, err := Find(ctx, st.ReadQueries(), 1, "OLD", gen1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("a known generation past a newer failed job matched %+v (legacy import %d), %v; want no job", j, legacy, err)
+	}
+	// With no failed job after it, the legacy import still matches.
+	alone := insertLegacy(t, st, "LEGACY")
+	if j, err := Find(ctx, st.ReadQueries(), 1, "LEGACY", gen1); err != nil || j.ID != alone {
+		t.Fatalf("a known generation beside a legacy import: %+v, %v; want the legacy import", j, err)
+	}
+}
+
+// Live jobs come oldest first by the time they were added, whatever the
+// fractional digits of that time.
+func TestLiveJobsAreOldestFirstAcrossFractionalSeconds(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	later := grab("LATER")
+	later.AddedAt = now.Add(100 * time.Millisecond)
+	first := create(t, st, later)
+	earlier := grab("EARLIER")
+	earlier.AddedAt = now
+	second := create(t, st, earlier)
+	live, err := Live(ctx, st.ReadQueries())
+	if err != nil || len(live) != 2 || live[0].ID != second.ID || live[1].ID != first.ID {
+		t.Fatalf("live jobs %+v, %v; want %q added at the whole second first", live, err, "EARLIER")
+	}
+}
+
+// A disabled client's downloads are not counted as kept: it is not
+// polled, so nothing it lists could clear them.
+func TestCountKeptUnknownGenerationLeavesOutDisabledClients(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO download_clients (id, kind, name, remove_completed_downloads, enabled)
+		VALUES (1, 'qbittorrent', 'qbit', 1, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	insertLegacy(t, st, "A")
+	if n, err := CountKeptUnknownGeneration(ctx, st.ReadQueries()); err != nil || n != 0 {
+		t.Fatalf("kept = %d, %v; want 0 for a disabled client", n, err)
+	}
+}
+
+// A job's facts say whether an import of it committed, which its recorded
+// import time shows whatever state it moved on to.
+func TestFactsSayWhetherAJobImported(t *testing.T) {
+	for _, tc := range []struct {
+		importedAt sql.NullString
+		want       bool
+	}{
+		{sql.NullString{String: "2026-12-17T00:00:00Z", Valid: true}, true},
+		{sql.NullString{}, false},
+	} {
+		job := sqlc.DownloadJob{State: string(domain.DownloadJobRemovalAuthorised), Removal: string(domain.DownloadJobRemovalUser), ImportedAt: tc.importedAt}
+		if got := Facts(job).Imported; got != tc.want {
+			t.Errorf("Facts(imported_at %+v).Imported = %v; want %v", tc.importedAt, got, tc.want)
+		}
+	}
+}

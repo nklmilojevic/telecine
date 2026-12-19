@@ -237,9 +237,9 @@ func TestFirstLinkPlacementRefusesASourceChangedAfterIntend(t *testing.T) {
 	if err := g.Intend(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// A plain link records its source by stat (tiered identity), so a
-	// change that keeps the size and restores the mtime is not seen here;
-	// a keeper is still verified in full before anything is removed.
+	// A plain link records its source by inode, size and mtime, so a
+	// same-size edit with a restored mtime is outside this check. A keeper
+	// on a different inode is hashed before destructive cleanup.
 	before := lstat(t, src)
 	e.write("downloads/movie.mkv", "RELEASE")
 	later := before.ModTime().Add(time.Second)

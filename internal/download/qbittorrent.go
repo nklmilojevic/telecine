@@ -556,6 +556,12 @@ func (c *qBittorrentClient) RemoveItem(ctx context.Context, downloadID string, d
 	return nil
 }
 
+// PostImportCategory is the category a finished import moves an item to,
+// "" when none is configured.
+func (c *qBittorrentClient) PostImportCategory() string {
+	return strings.TrimSpace(c.settings.PostImportCategory)
+}
+
 func (c *qBittorrentClient) MarkItemAsImported(ctx context.Context, downloadID string) error {
 	postCat := strings.TrimSpace(c.settings.PostImportCategory)
 	if postCat == "" {
