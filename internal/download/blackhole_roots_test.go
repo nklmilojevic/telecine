@@ -499,6 +499,34 @@ func TestAMountBelowALibraryRootIsTheLibrary(t *testing.T) {
 	}
 }
 
+// A mount below an item in what an overmount of the watch folder hides is
+// not the item's: the item a removal reaches through the mount on top
+// holds no mount, and passes. Without the overmount the same mount is in
+// the item, which is refused.
+func TestAMountHiddenBelowAnItemByAnOvermountIsNotInIt(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	library := filepath.Join(dir, "library")
+	cfg := blackholeAt(t, watch)
+	lines := []string{
+		"1 0 0:30 / / rw - overlay overlay rw",
+		"20 1 8:1 /old " + watch + " rw - ext4 /dev/sda1 rw",
+		"21 20 8:3 /other " + filepath.Join(watch, "Arrival.2016.1080p", "Subs") + " rw - ext4 /dev/sdc1 rw",
+	}
+	mountTable(t, lines...)
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("an item holding a mount: %v, want it refused", err)
+	}
+	// Mounted later over the watch folder: 21 is hidden below it.
+	mountTable(t, append(lines, "22 20 8:2 /fresh "+watch+" rw - ext4 /dev/sdb1 rw")...)
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); err != nil {
+		t.Fatalf("an item whose mount an overmount hides: %v, want it to pass", err)
+	}
+}
+
 // A mount namespace's root may name itself as its parent, as the kernel
 // sets it up: it is still the root every path is reached from.
 func TestAMountRootThatIsItsOwnParentIsTheRoot(t *testing.T) {

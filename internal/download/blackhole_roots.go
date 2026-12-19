@@ -84,10 +84,16 @@ func (in *inspection) check(watch, id string, roots []string) (removedItem, erro
 	if it.target != "" {
 		// A mount at or inside the item, of whatever filesystem, shows
 		// files that are not the item's: the removal never deletes through
-		// one. Its own walk refuses one mounted since, too.
+		// one. One an overmount hides is not reached from the item, and is
+		// left out, as mountsBelow leaves it out; one whose place cannot be
+		// told is not. The removal's own walk
+		// refuses one mounted since, too.
 		mounts, _ := in.mountsOnce()
 		for _, m := range mounts {
-			if within(m.point, it.target) {
+			if !within(m.point, it.target) {
+				continue
+			}
+			if top, ok := showing(mounts, m.point); !ok || top.id == m.id {
 				return removedItem{}, fmt.Errorf("%w: blackhole item %q is or holds the mount %q; it is not removed", ErrWatchFolderInLibrary, it.target, m.point)
 			}
 		}
