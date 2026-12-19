@@ -87,3 +87,40 @@ func TestAMountIsToldWithoutStatxMountIDs(t *testing.T) {
 		})
 	}
 }
+
+// Without mount privileges a same-device mount boundary is still told
+// from the descriptors' mount IDs alone: a folder whose descriptor is on
+// another mount ID than its parent's is a mount, though both are on one
+// device; one on the same mount ID is not.
+func TestASameDeviceMountIsToldFromFdinfoMountIDs(t *testing.T) {
+	statxWithout(t, unix.EPERM)
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(parent) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(parent, &st); err != nil {
+		t.Fatal(err)
+	}
+	original := fdMountID
+	t.Cleanup(func() { fdMountID = original })
+	for _, tc := range []struct {
+		childID uint64
+		want    bool
+	}{{childID: 41, want: true}, {childID: 40, want: false}} {
+		fdMountID = func(fd int) (uint64, error) {
+			if fd == parent {
+				return 40, nil
+			}
+			return tc.childID, nil
+		}
+		if mount, err := systemMountBoundary(parent, "child", st.Dev); err != nil || mount != tc.want {
+			t.Errorf("child on mount ID %d beside its parent's 40: mount %v, %v; want %v", tc.childID, mount, err, tc.want)
+		}
+	}
+}

@@ -18,8 +18,12 @@ func renameNoReplace(fromfd int, from string, tofd int, to string) error {
 	return err
 }
 
-// statxAt is unix.Statx, which a sandbox may deny.
-var statxAt = unix.Statx
+// statxAt is unix.Statx, which a sandbox may deny; fdMountID is
+// mounts.FDMountID.
+var (
+	statxAt   = unix.Statx
+	fdMountID = mounts.FDMountID
+)
 
 // systemMountBoundary reports whether the folder name of the folder dirfd
 // is a mount point, or on another mount than the folder holding it: by
@@ -58,7 +62,7 @@ func systemMountBoundary(dirfd int, name string, parentDev uint64) (bool, error)
 // name opened relative to it as a path descriptor, which reaches into a
 // mount at name and needs no permission on it.
 func fdMountBoundary(dirfd int, name string, parentDev uint64) (bool, error) {
-	parentID, err := mounts.FDMountID(dirfd)
+	parentID, err := fdMountID(dirfd)
 	if err != nil {
 		return false, fmt.Errorf("mount of the folder holding %q: %w", name, err)
 	}
@@ -74,7 +78,7 @@ func fdMountBoundary(dirfd int, name string, parentDev uint64) (bool, error) {
 	if st.Dev != parentDev {
 		return true, nil
 	}
-	childID, err := mounts.FDMountID(fd)
+	childID, err := fdMountID(fd)
 	if err != nil {
 		return false, fmt.Errorf("mount of %q: %w", name, err)
 	}
