@@ -298,90 +298,22 @@ func TestMovieEditorRefusesABulkMoveOfTwoMoviesToOneFolder(t *testing.T) {
 // Linux CI does not); the rules themselves are tested apart from the host
 // in the library.
 func TestMovieEditorMovesCaseDistinctFoldersOnlyWhereTheRootTellsThemApart(t *testing.T) {
-	srv, _ := newTestServer(t, func(sc *ServerConfig, _ *bytes.Buffer) {
-		lib, err := library.NewService(library.ServiceConfig{Store: sc.Store, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig())})
-		if err != nil {
-			t.Fatal(err)
-		}
-		sc.Library = lib
-	})
-	ctx := context.Background()
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootA, rootB, rootC := filepath.Join(dir, "a"), filepath.Join(dir, "b"), filepath.Join(dir, "c")
-	q := srv.store.WriteQueries()
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, r := range []string{rootA, rootB, rootC} {
-		if err := os.MkdirAll(r, 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := q.CreateRootFolder(ctx, sqlc.CreateRootFolderParams{Path: r, Accessible: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	upper, statErr := os.Stat(filepath.Join(dir, "C"))
-	lower, _ := os.Stat(rootC)
-	folds := statErr == nil && os.SameFile(upper, lower)
-	qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ids []int64
-	var folders []string
-	for i, name := range []string{"Dune", "dune"} {
-		root := []string{rootA, rootB}[i]
-		folder := filepath.Join(root, name)
-		if err := os.MkdirAll(folder, 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(folder, "Dune.mkv"), []byte(fmt.Sprintf("video %d", i)), 0o640); err != nil {
-			t.Fatal(err)
-		}
-		m, err := q.CreateMovie(ctx, sqlc.CreateMovieParams{
-			TmdbID: int64(3000 + i), Title: "Dune", Year: int64(1984 + 37*i),
-			Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
-			Path: folder, RootFolderPath: root, QualityProfileID: qp.ID, OriginalLanguageID: 1,
-			GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids, folders = append(ids, m.ID), append(folders, folder)
-	}
-
-	moveFiles := true
-	resp := doJSON(t, srv, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{MovieIDs: ids, RootFolderPath: &rootC, MoveFiles: &moveFiles})
-	if !folds {
-		if resp.Code >= 300 {
-			t.Fatalf("bulk move on a case-sensitive root = %d %s; want both moved", resp.Code, resp.Body)
-		}
-		for i, name := range []string{"Dune", "dune"} {
-			if got, err := os.ReadFile(filepath.Join(rootC, name, "Dune.mkv")); err != nil || string(got) != fmt.Sprintf("video %d", i) {
-				t.Fatalf("moved video of %s = %q, %v", name, got, err)
-			}
-		}
-		return
-	}
-	if resp.Code != http.StatusBadRequest || !bytes.Contains(resp.Body.Bytes(), []byte("would both move to")) {
-		t.Fatalf("bulk move on a case-folding root = %d %s; want the shared destination refused", resp.Code, resp.Body)
-	}
-	for i, id := range ids {
-		m, err := srv.store.ReadQueries().GetMovie(ctx, id)
-		if err != nil || m.Path != folders[i] {
-			t.Fatalf("movie %d path = %q, %v; want it unmoved at %q", id, m.Path, err, folders[i])
-		}
-		if got, err := os.ReadFile(filepath.Join(folders[i], "Dune.mkv")); err != nil || string(got) != fmt.Sprintf("video %d", i) {
-			t.Fatalf("video of movie %d = %q, %v; want it in place", id, got, err)
-		}
-	}
+	bulkMoveIntoOneRootFoldingCase(t, [2]string{"Dune", "dune"}, "Dune", 3000)
 }
 
 // Straße and STRASSE are one name under full case folding, which ext4
-// casefolding uses. Where the new root folds case the batch moving both
-// is refused before either moves; where it does not, both move.
+// casefolding and APFS use. Where the new root folds case the batch moving
+// both is refused before either moves; where it does not, both move.
 func TestMovieEditorRefusesSharpSAndItsExpansionWhereTheRootFoldsCase(t *testing.T) {
+	bulkMoveIntoOneRootFoldingCase(t, [2]string{"Stra\u00dfe", "STRASSE"}, "Strasse", 4000)
+}
+
+// bulkMoveIntoOneRootFoldingCase moves two movies, in folders named names
+// in two roots, into one new root. The new root holds a mixed-case entry,
+// so it states its own case rule both to the test and to the editor,
+// whatever filesystem the host has.
+func bulkMoveIntoOneRootFoldingCase(t *testing.T, names [2]string, title string, tmdbBase int64) {
+	t.Helper()
 	srv, _ := newTestServer(t, func(sc *ServerConfig, _ *bytes.Buffer) {
 		lib, err := library.NewService(library.ServiceConfig{Store: sc.Store, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig())})
 		if err != nil {
@@ -405,14 +337,21 @@ func TestMovieEditorRefusesSharpSAndItsExpansionWhereTheRootFoldsCase(t *testing
 			t.Fatal(err)
 		}
 	}
-	upper, statErr := os.Stat(filepath.Join(dir, "C"))
-	lower, _ := os.Stat(rootC)
-	folds := statErr == nil && os.SameFile(upper, lower)
+	const probe = "Probe"
+	if err := os.Mkdir(filepath.Join(rootC, probe), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mixed, err := os.Stat(filepath.Join(rootC, probe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, statErr := os.Stat(filepath.Join(rootC, "pROBE"))
+	folds := statErr == nil && os.SameFile(mixed, other)
 	qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := []string{"Stra\u00dfe", "STRASSE"}
+	video := title + ".mkv"
 	var ids []int64
 	var folders []string
 	for i, name := range names {
@@ -421,11 +360,11 @@ func TestMovieEditorRefusesSharpSAndItsExpansionWhereTheRootFoldsCase(t *testing
 		if err := os.MkdirAll(folder, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(folder, "Strasse.mkv"), []byte(fmt.Sprintf("video %d", i)), 0o640); err != nil {
+		if err := os.WriteFile(filepath.Join(folder, video), []byte(fmt.Sprintf("video %d", i)), 0o640); err != nil {
 			t.Fatal(err)
 		}
 		m, err := q.CreateMovie(ctx, sqlc.CreateMovieParams{
-			TmdbID: int64(4000 + i), Title: "Strasse", Year: int64(1990 + i),
+			TmdbID: tmdbBase + int64(i), Title: title, Year: int64(1984 + 37*i),
 			Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
 			Path: folder, RootFolderPath: root, QualityProfileID: qp.ID, OriginalLanguageID: 1,
 			GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
@@ -443,7 +382,7 @@ func TestMovieEditorRefusesSharpSAndItsExpansionWhereTheRootFoldsCase(t *testing
 			t.Fatalf("bulk move on a case-sensitive root = %d %s; want both moved", resp.Code, resp.Body)
 		}
 		for i, name := range names {
-			if got, err := os.ReadFile(filepath.Join(rootC, name, "Strasse.mkv")); err != nil || string(got) != fmt.Sprintf("video %d", i) {
+			if got, err := os.ReadFile(filepath.Join(rootC, name, video)); err != nil || string(got) != fmt.Sprintf("video %d", i) {
 				t.Fatalf("moved video of %s = %q, %v", name, got, err)
 			}
 		}
@@ -457,11 +396,11 @@ func TestMovieEditorRefusesSharpSAndItsExpansionWhereTheRootFoldsCase(t *testing
 		if err != nil || m.Path != folders[i] {
 			t.Fatalf("movie %d path = %q, %v; want it unmoved at %q", id, m.Path, err, folders[i])
 		}
-		if got, err := os.ReadFile(filepath.Join(folders[i], "Strasse.mkv")); err != nil || string(got) != fmt.Sprintf("video %d", i) {
+		if got, err := os.ReadFile(filepath.Join(folders[i], video)); err != nil || string(got) != fmt.Sprintf("video %d", i) {
 			t.Fatalf("video of movie %d = %q, %v; want it in place", id, got, err)
 		}
 	}
-	if entries, err := os.ReadDir(rootC); err != nil || len(entries) != 0 {
-		t.Fatalf("new root holds %v, %v; want nothing", entries, err)
+	if entries, err := os.ReadDir(rootC); err != nil || len(entries) != 1 || entries[0].Name() != probe {
+		t.Fatalf("new root holds %v, %v; want only %s", entries, err, probe)
 	}
 }
