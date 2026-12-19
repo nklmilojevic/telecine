@@ -3,9 +3,12 @@ package scheduler_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 )
 
@@ -165,5 +168,38 @@ func TestAnImportToldAgainIsRecheckedFirst(t *testing.T) {
 	}
 	if marked := w.client.snapshotMarked(); len(marked) != 0 {
 		t.Fatalf("marked %v, want the replacement left alone", marked)
+	}
+}
+
+// A TV import that commits its episode but keeps a video it could not
+// match is not told finished, on its poll or a later one: telling a client
+// with a post-import category moves the download out of the queue, and
+// its warning with it, while part of it still needs the user.
+func TestAnImportKeptForAnUnmatchedVideoIsNeverMarked(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	w.client.markMovesOut = true
+	c := &markerClient{goldenClient: w.client, category: "imported"}
+	w.wrap = func(*goldenClient) download.Client { return c }
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	seedFakeVideoFile(t, filepath.Join(w.dl, title, "Fallout.S03E09.1080p.WEB-DL.x264-GRP.mkv"), "no such episode", w.time().Add(-time.Minute))
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	for range 3 {
+		if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v, want a partly imported download left unmarked", marked)
+	}
+	queue := w.svc.ListTVQueue()
+	if len(queue) != 1 {
+		t.Fatalf("queue %+v, want the kept download", queue)
+	}
+	if !slices.ContainsFunc(queue[0].StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == "Import blocked" }) {
+		t.Fatalf("messages %+v, want the import warning", queue[0].StatusMessages)
 	}
 }

@@ -377,6 +377,10 @@ func (s *Service) setJobMessage(ctx context.Context, job sqlc.DownloadJob, title
 // import committed but whose file cleanup has not finished.
 const importCleanupUnfinished = "Import cleanup unfinished"
 
+// importKeptPart titles the message of an imported job whose download
+// holds what the import did not take: the import is not whole.
+const importKeptPart = "Import blocked"
+
 func hasMessage(job sqlc.DownloadJob, title string) bool {
 	return slices.ContainsFunc(jobs.DetailsOf(job).Messages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == title })
 }
@@ -436,7 +440,7 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	cleanup := flagged || open > 0
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
 	if !cleanup && !remove {
-		if !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported &&
+		if !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported && !hasMessage(job, importKeptPart) &&
 			job.Generation != "" && download.Generation(p.cfg.Kind, item) == job.Generation &&
 			job.ImportedAt.Valid && now.Sub(jobTime(job.ImportedAt.String)) < remarkWindow &&
 			!strings.EqualFold(strings.TrimSpace(item.Category), postImport) {
@@ -446,7 +450,9 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 			// before it is told, as for a fresh import. Only for
 			// remarkWindow after the import, so a mark that keeps failing
 			// is not sent forever, and imports older than a post-import
-			// category set since are left alone.
+			// category set since are left alone. An import that kept part
+			// of the download is not whole, and is never told, as on its
+			// own poll.
 			mark = true
 		}
 		return s.noRemoval(ctx, p.cfg, job, now)
@@ -929,7 +935,7 @@ func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, 
 			// Everything targeted is in the library, but the download
 			// holds what the import did not take: it stays, and says why.
 			p.res.Blocked++
-			job, err := s.setJobMessages(ctx, job, append(message("Import blocked", out.keepErr.Error()), out.kept...), now)
+			job, err := s.setJobMessages(ctx, job, append(message(importKeptPart, out.keepErr.Error()), out.kept...), now)
 			return job, false, err
 		}
 		p.res.Imported++
