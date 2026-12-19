@@ -381,6 +381,8 @@ type unfinishedCleanupWorld struct {
 	client  *mockDownloadClient
 	srcs    map[string]string
 	blocked map[string]bool
+	// removing, when set, runs as the cleanup removes a download's source.
+	removing func(id string)
 }
 
 func newUnfinishedCleanupWorld(t *testing.T, removeCompleted bool, ids ...string) *unfinishedCleanupWorld {
@@ -423,6 +425,9 @@ func newUnfinishedCleanupWorld(t *testing.T, removeCompleted bool, ids ...string
 		for id, src := range w.srcs {
 			if op == "remove" && filepath.Base(from) == filepath.Base(src) && w.blocked[id] {
 				return &os.PathError{Op: "remove", Path: from, Err: os.ErrPermission}
+			}
+			if op == "remove" && filepath.Base(from) == filepath.Base(src) && w.removing != nil {
+				w.removing(id)
 			}
 		}
 		return nil
@@ -508,7 +513,11 @@ func TestARetriedSourceCleanupIsNotReportedAsAFileKept(t *testing.T) {
 	if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 {
 		t.Fatalf("poll after the fault = %+v, %v; want the import finished", res, err)
 	}
-	for _, q := range w.svc.ListTVQueue() {
+	queue := w.svc.ListTVQueue()
+	if len(queue) != 1 || queue[0].ID != "SEV-1" {
+		t.Fatalf("queue %+v, want the recovered download", queue)
+	}
+	for _, q := range queue {
 		if len(q.StatusMessages) != 0 {
 			t.Fatalf("queue entry %s says %+v once its cleanup finished, want nothing", q.ID, q.StatusMessages)
 		}
@@ -644,5 +653,35 @@ func TestARefusedMovieSourceRemovalKeepsTheDownloadButFinishesTheImport(t *testi
 			return m.Title == "Import cleanup unfinished" || m.Title == "Post-commit cleanup failed"
 		}) {
 		t.Fatalf("queue %+v, want the download kept in its client and no unfinished cleanup", q)
+	}
+}
+
+// A recovered import whose download the client replaced under the same ID
+// while the cleanup finished is not marked imported: marking it (a
+// qBittorrent post-import category) would take the replacement out of the
+// listing. Removal on or off, the item is rechecked before it is marked.
+func TestARecoveredImportIsNotMarkedOnAReplacementOfItsDownload(t *testing.T) {
+	for _, removeCompleted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removal %v", removeCompleted), func(t *testing.T) {
+			ctx := context.Background()
+			w := newUnfinishedCleanupWorld(t, removeCompleted, "SEV-1")
+			w.blocked["SEV-1"] = true
+			if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Blocked != 1 {
+				t.Fatalf("first poll = %+v, %v; want the cleanup blocked", res, err)
+			}
+			w.blocked["SEV-1"] = false
+			w.removing = func(string) {
+				w.client.mu.Lock()
+				defer w.client.mu.Unlock()
+				readded := time.Now().Add(time.Minute)
+				w.client.items[0].AddedAt = &readded
+			}
+			if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 {
+				t.Fatalf("recovery poll = %+v, %v; want the import finished", res, err)
+			}
+			if marked, removed := w.client.snapshotMarked(), w.client.snapshotRemoved(); len(marked) != 0 || len(removed) != 0 {
+				t.Fatalf("marked %v, removed %v; want the replacement untouched", marked, removed)
+			}
+		})
 	}
 }

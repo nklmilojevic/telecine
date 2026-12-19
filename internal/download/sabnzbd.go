@@ -564,6 +564,10 @@ func (c *sabnzbdClient) deleteFromScope(ctx context.Context, mode, id, delFiles 
 	return true, nil
 }
 
+// PostImportCategory is "": telling the client an import finished does
+// nothing.
+func (c *sabnzbdClient) PostImportCategory() string { return "" }
+
 func (c *sabnzbdClient) MarkItemAsImported(_ context.Context, _ string) error {
 	return nil
 }

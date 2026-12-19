@@ -462,6 +462,10 @@ func (c *nzbgetClient) RemoveItem(ctx context.Context, downloadID string, delete
 	return c.scrubber.wrap(ErrNotFound, "nzbget item %d not found", id)
 }
 
+// PostImportCategory is "": telling the client an import finished does
+// nothing.
+func (c *nzbgetClient) PostImportCategory() string { return "" }
+
 func (c *nzbgetClient) MarkItemAsImported(_ context.Context, _ string) error {
 	return nil
 }

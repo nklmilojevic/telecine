@@ -3,6 +3,7 @@ package scheduler_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/download"
@@ -221,8 +222,12 @@ func TestRemovalLifecycleL5APartWayDeleteIsRefusedOnTheNextPoll(t *testing.T) {
 // L6: an authorised removal whose item the client stops listing happened.
 func TestRemovalLifecycleL6AnAuthorisedRemovalWhoseItemIsGoneIsRemoved(t *testing.T) {
 	w, _, id := removalWorld(t)
-	w.failNextRemoval(errors.New("remove blackhole item: permission denied"))
-	_ = w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true)
+	denied := errors.New("remove blackhole item: permission denied")
+	w.failNextRemoval(denied)
+	if err := w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true); !errors.Is(err, denied) {
+		t.Fatalf("remove = %v, want the client's failure", err)
+	}
+	w.wantJob(`removal_authorised removal="user" removed_at=0`)
 	w.list()
 	w.mustPoll()
 	w.mustPoll()
@@ -245,7 +250,10 @@ func TestRemovalLifecycleL7AReadOnlyClientsItemIsIgnored(t *testing.T) {
 func TestRemovalLifecycleL8ARefusedJobIsDismissed(t *testing.T) {
 	w, _, id := removalWorld(t)
 	w.failNextRemoval(errNotReady)
-	_ = w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true)
+	if err := w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true); !errors.Is(err, download.ErrItemNotReady) {
+		t.Fatalf("remove = %v, want it refused as not ready", err)
+	}
+	w.wantJob(`failed removal="" removed_at=0`)
 	if err := w.svc.RemoveTrackedDownload(w.ctx, id, false, false, true); err != nil {
 		t.Fatalf("dismiss = %v", err)
 	}
@@ -272,6 +280,13 @@ func TestARefusedRemovalOfAnItemListedAgainCanBeRemovedAgain(t *testing.T) {
 	queue := w.svc.TrackedDownloads()
 	if len(queue) != 1 {
 		t.Fatalf("queue = %+v, want the ready item tracked again", queue)
+	}
+	// A new queue entry: a stale request for the refused job names nothing.
+	if queue[0].QueueID == id {
+		t.Fatalf("the item listed again kept the refused job's queue ID %d", id)
+	}
+	if _, ok := w.svc.TrackedDownloadByQueueID(id); ok {
+		t.Fatalf("the refused job's queue ID %d still names an entry", id)
 	}
 	if err := w.svc.RemoveTrackedDownload(w.ctx, queue[0].QueueID, true, false, true); err != nil {
 		t.Fatalf("remove the ready item again = %v", err)
@@ -303,4 +318,36 @@ func TestRemovalLifecycleL5TheRefusalOfAnImportsRemovalOutlastsPolls(t *testing.
 	if rows := w.rows(`SELECT 1 FROM download_jobs WHERE status_messages LIKE '%was cut short%'`); len(rows) != 1 {
 		t.Fatalf("jobs %v after two polls, want the cut-short reason kept", w.rows(`SELECT status_messages FROM download_jobs`))
 	}
+}
+
+// A refusal of an import's removal that cannot be recorded is a failure of
+// the poll, not a refusal it keeps quiet about: the job stays authorised,
+// the client is told nothing, and the next poll proves the import again
+// and carries out the removal.
+func TestARefusalThatCannotBeRecordedFailsThePoll(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	w.removals(true, false)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	if err := goldenMovie.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	w.failNextRemoval(errNotReady)
+	w.exec(`CREATE TRIGGER refuse_refusal BEFORE UPDATE OF state ON download_jobs
+		WHEN OLD.state = 'removal_authorised' AND NEW.removal = '' BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("poll = %v, want the unrecorded refusal reported", err)
+	}
+	w.wantJob(`removal_authorised removal="import" removed_at=0`)
+	w.wantRemoved(0)
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v, want the client told nothing", marked)
+	}
+	// The next poll proves the import again and removes the item it was
+	// authorised to, now ready.
+	w.exec(`DROP TRIGGER refuse_refusal`)
+	w.mustPoll()
+	w.wantJob(`removed removal="import" removed_at=1`)
+	w.wantRemoved(1)
 }

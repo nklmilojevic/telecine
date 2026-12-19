@@ -475,9 +475,10 @@ type DownloadJobFacts struct {
 	State      DownloadJobState
 	Generation string
 	Removal    DownloadJobRemoval
-	// Imported is whether an import of the job committed. Only Wire reads
-	// it; transitions carry it and set it on DownloadJobImportCommitted, but
-	// do not decide on it.
+	// Imported records whether an import of the job committed. Wire uses it
+	// to display a user's removal, and Next uses it to restore the job's
+	// state after a refused removal; transitions carry it and set it on
+	// DownloadJobImportCommitted.
 	Imported bool
 }
 

@@ -486,7 +486,7 @@
     ],
     "searches": null,
     "seriesBlocklist": [],
-    "step": "crash mid-import"
+    "step": "seed interrupted job"
   },
   {
     "blocklist": [],

@@ -57,17 +57,40 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 		return nil
 	}
 	in := &inspection{stats: map[string]statResult{}}
+	_, err := in.check(watch, strings.TrimSpace(downloadID), roots)
+	return err
+}
+
+// check inspects the item id of the watch folder watch, as RemoveItem
+// finds it, and refuses it, as CheckRemovalOutsideRoots does, where
+// removing it could reach one of roots. It returns what removing it
+// deletes.
+func (in *inspection) check(watch, id string, roots []string) (removedItem, error) {
 	watchForms, err := in.resolvedForms(watch)
 	if err != nil {
-		return uninspected{fmt.Sprintf("blackhole watch folder %q", watch), err}
+		return removedItem{}, uninspected{fmt.Sprintf("blackhole watch folder %q", watch), err}
 	}
-	it, err := in.item(watch, strings.TrimSpace(downloadID))
+	// The item is looked for in the watch folder as it was resolved for
+	// the overlap checks, never resolved again: what is pinned and deleted
+	// is in the folder those checks compared with the library.
+	it, err := in.item(watchForms[len(watchForms)-1], id)
 	if err != nil {
-		return uninspected{fmt.Sprintf("blackhole item %q in watch folder %q", downloadID, watch), err}
+		return removedItem{}, uninspected{fmt.Sprintf("blackhole item %q in watch folder %q", id, watch), err}
 	}
 	removed, err := in.removedOrigins(watchForms, it.target)
 	if err != nil {
-		return uninspected{fmt.Sprintf("the mounts of blackhole watch folder %q", watch), err}
+		return removedItem{}, uninspected{fmt.Sprintf("the mounts of blackhole watch folder %q", watch), err}
+	}
+	if it.target != "" {
+		// A mount at or inside the item, of whatever filesystem, shows
+		// files that are not the item's: the removal never deletes through
+		// one. Its own walk refuses one mounted since, too.
+		mounts, _ := in.mountsOnce()
+		for _, m := range mounts {
+			if within(m.point, it.target) {
+				return removedItem{}, fmt.Errorf("%w: blackhole item %q is or holds the mount %q; it is not removed", ErrWatchFolderInLibrary, it.target, m.point)
+			}
+		}
 	}
 	seen := map[string]bool{}
 	for _, root := range roots {
@@ -78,13 +101,13 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 		seen[root] = true
 		hit, err := in.reaches(watchForms, it, removed, root)
 		if err != nil {
-			return uninspected{fmt.Sprintf("library root %q", root), err}
+			return removedItem{}, uninspected{fmt.Sprintf("library root %q", root), err}
 		}
 		if hit {
-			return fmt.Errorf("%w: %w: blackhole watch folder %q overlaps library root %q; its items are not removed", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, root)
+			return removedItem{}, fmt.Errorf("%w: %w: blackhole watch folder %q overlaps library root %q; its items are not removed", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, root)
 		}
 	}
-	return nil
+	return it, nil
 }
 
 // uninspected is a removal refused because what it would delete, or a
@@ -146,27 +169,80 @@ func missing(err error) bool {
 type removedItem struct {
 	target        string
 	tree, holders map[string]bool
+	// watch is the resolved watch folder and path the entries from it to
+	// the target, the target's last, each with the identity on disk it was
+	// inspected with: what the removal pins and deletes.
+	watch, watchID string
+	path           []pinnedEntry
+	// root is the target as inspected, and listing every folder of its
+	// tree, by identity, with each entry it held then: the removal deletes
+	// these entries and nothing else.
+	root    fingerprint
+	listing map[string]map[string]fingerprint
+	// partial is set when the item, or an entry in it, is named as one a
+	// downloader is still writing (blackholePartialSuffixes).
+	partial bool
 }
 
-// item finds the tree removing the item id deletes, as RemoveItem finds it.
-// A watch folder that does not exist yet, or holds no such item, has none.
-func (in *inspection) item(watch, id string) (removedItem, error) {
+// fingerprint is an entry as inspected: its identity on disk, whether it
+// is a folder, its modification time and, for anything else, its size.
+// Time and size catch a file written to again since, and an entry made
+// with a freed identity in a later clock tick than the original was
+// written in; they do not catch one made in the same tick, the kernel's
+// clock being coarse. Only the removal's pin, held from its first pass,
+// makes an identity conclusive (removePinned).
+type fingerprint struct {
+	id    string
+	dir   bool
+	size  int64
+	mtime int64
+}
+
+func fingerprintOf(info os.FileInfo) fingerprint {
+	if info.IsDir() {
+		return fingerprint{id: identity(info), dir: true, mtime: info.ModTime().UnixNano()}
+	}
+	return fingerprint{id: identity(info), size: info.Size(), mtime: info.ModTime().UnixNano()}
+}
+
+// pinnedEntry is one entry on the way to a removed item, and its identity
+// on disk when it was inspected.
+type pinnedEntry struct {
+	name, id string
+}
+
+// item finds the tree removing the item id deletes from the watch folder
+// at resolved, the path its symlinks resolved to. A watch folder that does
+// not exist yet, or holds no such item, has none.
+func (in *inspection) item(resolved, id string) (removedItem, error) {
 	it := removedItem{tree: map[string]bool{}, holders: map[string]bool{}}
 	if id == "" {
 		return it, nil
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(watch))
-	if errors.Is(err, fs.ErrNotExist) {
+	target, err := removalTarget(resolved, id)
+	if missing(err) {
 		return it, nil
+	}
+	if err != nil || target == "" {
+		return it, err
+	}
+	it.target, it.watch = target, resolved
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return removedItem{}, err
+	}
+	it.watchID = identity(info)
+	info, err = os.Lstat(target)
+	if missing(err) {
+		// Gone since the folder was read: there is nothing to remove.
+		return removedItem{tree: map[string]bool{}, holders: map[string]bool{}}, nil
 	}
 	if err != nil {
 		return removedItem{}, err
 	}
-	target, err := removalTarget(resolved, id)
-	if err != nil || target == "" {
-		return it, err
-	}
-	it.target = target
+	it.path = []pinnedEntry{{name: filepath.Base(target), id: identity(info)}}
+	it.root = fingerprintOf(info)
+	it.listing = map[string]map[string]fingerprint{}
 	for p := filepath.Dir(target); within(p, resolved) && p != resolved; p = filepath.Dir(p) {
 		info, err := os.Stat(p)
 		if err != nil {
@@ -175,20 +251,31 @@ func (in *inspection) item(watch, id string) (removedItem, error) {
 		if id := identity(info); id != "" {
 			it.holders[id] = true
 		}
+		it.path = append([]pinnedEntry{{name: filepath.Base(p), id: identity(info)}}, it.path...)
 	}
-	err = filepath.WalkDir(target, func(_ string, d fs.DirEntry, err error) error {
+	it.partial = isBlackholeIgnoredEntry(filepath.Base(target))
+	dirIDs := map[string]string{}
+	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
-		}
-		if !d.IsDir() {
-			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		if id := identity(info); id != "" {
-			it.tree[id] = true
+		fp := fingerprintOf(info)
+		if p != target {
+			if hasPartialSuffix(d.Name()) {
+				it.partial = true
+			}
+			it.listing[dirIDs[filepath.Dir(p)]][d.Name()] = fp
+		}
+		if d.IsDir() {
+			dirIDs[p] = fp.id
+			it.listing[fp.id] = map[string]fingerprint{}
+			if fp.id != "" {
+				it.tree[fp.id] = true
+			}
 		}
 		return nil
 	})

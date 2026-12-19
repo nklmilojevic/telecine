@@ -309,6 +309,9 @@ func (c *goldenClient) snapshotRemovals() []goldenRemoval {
 
 // goldenWorld is one scenario's service, client and recorders.
 type goldenWorld struct {
+	// wrap, when set, is the client the service is given in place of the
+	// recording one, which it wraps.
+	wrap     func(*goldenClient) download.Client
 	t        *testing.T
 	ctx      context.Context
 	m        goldenMedia
@@ -361,7 +364,12 @@ func (w *goldenWorld) start() {
 	w.t.Helper()
 	roots := []string{filepath.Join(w.base, "movies"), filepath.Join(w.base, "tv")}
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
-		Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.client, nil },
+		Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			if w.wrap != nil {
+				return w.wrap(w.client), nil
+			}
+			return w.client, nil
+		},
 		NotifierFactory: func(cfg domain.NotificationConfig) (notify.Notifier, error) {
 			w.notes.mu.Lock()
 			w.notes.cfg = cfg
@@ -789,8 +797,11 @@ var goldenScenarios = []struct {
 		w.poll()
 	}},
 	{"import-reset-then-import", func(w *goldenWorld) {
-		// An import of a completed download that a crash cut short starts
-		// again on the first poll after the restart, and imports once.
+		// A job persisted as importing, as a crash during an import leaves
+		// it, is seeded directly (no import ran) before a scheduler restart
+		// on the same store: the first poll after it starts the import
+		// again and imports once. Crashes during the import's file and
+		// journal writes are internal/crashtest's.
 		w.removals(true, false)
 		title := w.m.title("1080p.WEB-DL.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
@@ -798,7 +809,7 @@ var goldenScenarios = []struct {
 		w.poll()
 		w.video(title)
 		w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
-		w.step("crash mid-import", func() (any, error) {
+		w.step("seed interrupted job", func() (any, error) {
 			w.exec(`UPDATE download_jobs SET state = 'importing' WHERE download_id = ?`, goldenHash(title))
 			return nil, nil
 		})

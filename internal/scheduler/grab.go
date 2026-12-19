@@ -242,7 +242,8 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 	now := r.now
 	// The grab is a job from here on, recorded with its history row.
 	var job sqlc.DownloadJob
-	err = s.recordGrab(ctx, g, &job, func(q *sqlc.Queries) error {
+	listing := &grabListing{}
+	err = s.recordGrab(ctx, g, &job, listing, func(q *sqlc.Queries) error {
 		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
 			MovieID:       sql.NullInt64{Int64: movie.ID, Valid: true},
 			SourceTitle:   release.Title,
@@ -256,7 +257,7 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 			return fmt.Errorf("record grabbed history event: %w", err)
 		}
 		var err error
-		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, since, now)
+		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, listing, since, now)
 		if err != nil {
 			return err
 		}
@@ -438,10 +439,11 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	now := r.now
 	// The grab is a job from here on, recorded with its history rows.
 	var job sqlc.DownloadJob
-	err = s.recordGrab(ctx, g, &job, func(q *sqlc.Queries) error {
+	listing := &grabListing{}
+	err = s.recordGrab(ctx, g, &job, listing, func(q *sqlc.Queries) error {
 		var err error
 		job, err = grabJob(ctx, q, g.cfg.ID, downloadID, domain.MediaTypeSeries,
-			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, since, now)
+			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, listing, since, now)
 		if err != nil {
 			return err
 		}

@@ -240,3 +240,24 @@ func TestAMovieIsNotRenamedIntoASeriesRootItsNamingRendersInto(t *testing.T) {
 	requireDir(t, f.dir, "TV", "arrival.2016.web.mkv")
 	requireDir(t, seriesRoot)
 }
+
+// The inverse: a catalogued movie file inside a series root registered
+// below the movie's folder is not renamed out of it, though the naming
+// format renders outside it.
+func TestAMovieFileInASeriesRootBelowItsFolderIsNotRenamedOutOfIt(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixtureWithFormat(t, filepath.Join("TV", "arrival.2016.web.mkv"), "{Movie Title} ({Release Year})")
+	seriesRoot := filepath.Join(f.dir, "TV")
+	writeFile(t, filepath.Join(seriesRoot, "arrival.2016.web.en.srt"), "subtitle")
+	at := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	if _, err := f.st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path: seriesRoot, Accessible: 1, MediaType: string(domain.MediaTypeSeries), CreatedAt: at, UpdatedAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.RenameFiles(ctx, f.movieID, nil); err == nil || n != 0 {
+		t.Fatalf("RenameFiles = %d, %v; want it refused", n, err)
+	}
+	requireDir(t, seriesRoot, "arrival.2016.web.en.srt", "arrival.2016.web.mkv")
+	requireDir(t, f.dir, "TV")
+}

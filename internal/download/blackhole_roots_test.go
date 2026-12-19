@@ -543,3 +543,37 @@ func refusedAsOverlap(err error) bool {
 	var u uninspected
 	return errors.Is(err, ErrWatchFolderInLibrary) && !errors.As(err, &u)
 }
+
+// An item of a watch folder spelled relative to the working directory is
+// compared with the mounts by its absolute path: a safe item is removable,
+// and a mount of the library inside it is still found.
+func TestAnItemOfARelativeWatchFolderIsCheckedAgainstTheMounts(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	library := filepath.Join(dir, "library")
+	inItem := filepath.Join(dir, "watch", "Dune.2021.1080p", "extras")
+	for _, d := range []string{filepath.Join(dir, "watch", "Arrival.2016.1080p"), inItem, library} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(dir)
+	t.Cleanup(func() { readMountInfo = systemMountInfo })
+	readMountInfo = func() ([]byte, error) {
+		return []byte(strings.Join([]string{
+			"1 0 0:30 / / rw - overlay overlay rw",
+			"20 1 8:1 /data/media/movies " + library + " rw - ext4 /dev/sda1 rw",
+			"22 1 8:1 /data/media/movies/Dune " + inItem + " rw - ext4 /dev/sda1 rw",
+		}, "\n") + "\n"), nil
+	}
+	cfg := domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: "watch", WatchFolder: "watch", Protocol: domain.ProtocolTorrent}}
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); err != nil {
+		t.Errorf("an item beside the library under a relative watch folder: %v", err)
+	}
+	if err := CheckRemovalOutsideRoots(cfg, "Dune.2021.1080p", []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) || errors.As(err, new(uninspected)) {
+		t.Errorf("an item holding a mount of the library under a relative watch folder: %v, want it refused as an overlap", err)
+	}
+}

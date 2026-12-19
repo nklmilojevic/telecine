@@ -419,6 +419,7 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 		before = append(before, *fromHere)
 	}
 
+	beforeOwners, afterOwners := indexOwners(before), indexOwners(after)
 	moving := make(map[string]bool, 2*len(subs))
 	for _, s := range subs {
 		name := newStem + s.tail
@@ -427,7 +428,7 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 		if !isSubtitleName(name) {
 			continue
 		}
-		for _, owner := range subtitleOwners(name, after) {
+		for _, owner := range afterOwners.owners(name) {
 			if owner != to {
 				return fmt.Errorf("%w: subtitle %q would belong to %q", fsjournal.ErrDestinationExists, filepath.Join(dir, name), owner)
 			}
@@ -438,8 +439,8 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 		if moving[p] || !isSubtitleName(e.Name()) || !isFile(p) {
 			continue
 		}
-		kept := subtitleOwners(e.Name(), after)
-		for _, owner := range subtitleOwners(e.Name(), before) {
+		kept := afterOwners.owners(e.Name())
+		for _, owner := range beforeOwners.owners(e.Name()) {
 			if fromHere != nil && owner == fromHere.path {
 				continue
 			}
@@ -451,21 +452,34 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 	return nil
 }
 
-// subtitleOwners lists the videos the subtitle scanner gives the subtitle
-// named name to, among videos.
-func subtitleOwners(name string, videos []libraryVideo) []string {
-	stems := make([]string, len(videos))
-	for i, v := range videos {
-		stems[i] = v.stem
-	}
-	subNoExt := strings.TrimSuffix(name, filepath.Ext(name))
-	var out []string
+// ownerIndex groups videos by their stem as the subtitle scanner compares
+// stems, in lower case, so a subtitle's owners are found from its own name
+// rather than by testing it against every video.
+type ownerIndex map[string][]string
+
+func indexOwners(videos []libraryVideo) ownerIndex {
+	ix := make(ownerIndex, len(videos))
 	for _, v := range videos {
-		if subtitle.OwnsSidecar(v.stem, subNoExt, stems) {
-			out = append(out, v.path)
+		k := strings.ToLower(v.stem)
+		ix[k] = append(ix[k], v.path)
+	}
+	return ix
+}
+
+// owners lists the videos the subtitle scanner gives the subtitle named
+// name to (subtitle.OwnsSidecar): those with the longest stem its name
+// starts with, ending where the name does or at a dot.
+func (ix ownerIndex) owners(name string) []string {
+	lower := strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
+	for i := len(lower); i >= 0; i-- {
+		if i < len(lower) && lower[i] != '.' {
+			continue
+		}
+		if paths, ok := ix[lower[:i]]; ok {
+			return paths
 		}
 	}
-	return out
+	return nil
 }
 
 // isSubtitleName reports whether the subtitle scanner reads a file named

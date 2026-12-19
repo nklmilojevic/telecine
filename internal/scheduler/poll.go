@@ -225,7 +225,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
-	imp, tvImp, err := s.buildPollImporters(ctx, mappings, settings)
+	imp, tvImp, err := s.buildPollImporters(ctx, mappings, settings, tvState.formats)
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
@@ -436,18 +436,23 @@ func (s *Service) buildImporterWithInputs(inputs importerInputs, mediaType domai
 	return importer.New(s.store, s.prober, builder, cfg)
 }
 
+// buildPollImporters builds the poll's movie and TV importers. The series
+// custom formats are the ones the poll's TV state already loaded; only the
+// movie ones are read here.
 func (s *Service) buildPollImporters(
 	ctx context.Context,
 	mappings []domain.RemotePathMapping,
 	settings loadedSettings,
+	seriesFormats []domain.CustomFormat,
 ) (*importer.Importer, *importer.Importer, error) {
 	if s.customImporter != nil {
 		return s.customImporter, s.customImporter, nil
 	}
-	inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true, domain.MediaTypeMovie, domain.MediaTypeSeries)
+	inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true, domain.MediaTypeMovie)
 	if err != nil {
 		return nil, nil, err
 	}
+	inputs.cfs[domain.MediaTypeSeries] = seriesFormats
 	return s.buildImporterWithInputs(inputs, domain.MediaTypeMovie),
 		s.buildImporterWithInputs(inputs, domain.MediaTypeSeries),
 		nil

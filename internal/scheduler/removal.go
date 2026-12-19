@@ -33,7 +33,10 @@ func (s *Service) removeAuthorised(ctx context.Context, client download.Client, 
 	if download.RemovalRefused(err) {
 		refused, terr := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobRemovalRefused, "", now)
 		if terr != nil {
-			return terr
+			// The refusal could not be recorded: the job stays authorised,
+			// and the failure goes to the caller as one, not as a refusal
+			// it would keep quiet about. Nothing was removed.
+			return download.NothingRemoved(fmt.Errorf("remove %q from its client: %v; record the refusal: %w", item.DownloadID, err, terr))
 		}
 		title := removalRefusedTitle
 		if errors.Is(err, download.ErrWatchFolderInLibrary) {
@@ -61,20 +64,21 @@ func (s *Service) removeAuthorised(ctx context.Context, client download.Client, 
 }
 
 // removeOutsideLibrary asks the client to remove an item with its data.
-// A client that deletes its items' files itself, a blackhole, is checked
-// against the library first, and the check and the delete run holding the
-// store's writes: a root or catalogued file recorded meanwhile commits
-// either before the check, which then refuses, or after the delete.
+// A client that deletes its items' files itself, a blackhole, checks the
+// item against the library and deletes the tree it checked in one
+// operation (download.RemoveItemOutsideRoots), holding the store's
+// writes: a root or catalogued file recorded meanwhile commits either
+// before the check, which then refuses, or after the delete.
 func (s *Service) removeOutsideLibrary(ctx context.Context, client download.Client, downloadID string) error {
-	cfg := client.Config()
-	if !download.RemovesFilesItself(cfg) {
+	if !download.RemovesFilesItself(client.Config()) {
 		return client.RemoveItem(ctx, downloadID, true)
 	}
 	return s.store.HoldWrites(ctx, func() error {
-		if err := s.checkRemovalOutsideLibrary(ctx, cfg, downloadID); err != nil {
-			return err
+		roots, err := s.libraryPaths(ctx)
+		if err != nil {
+			return download.NothingRemoved(err)
 		}
-		return client.RemoveItem(ctx, downloadID, true)
+		return download.RemoveItemOutsideRoots(ctx, client, downloadID, roots)
 	})
 }
 
@@ -93,23 +97,35 @@ func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.Dow
 	if !download.RemovesFilesItself(cfg) {
 		return nil
 	}
-	roots, err := s.loadRootFolders(ctx)
+	roots, err := s.libraryPaths(ctx)
 	if err != nil {
 		return err
 	}
+	return download.CheckRemovalOutsideRoots(cfg, downloadID, roots)
+}
+
+// libraryPaths are the paths a client deleting its own files must not
+// reach: the registered and configured roots, the roots catalogued movies
+// and series still name, their own folders, and the folders catalogued
+// files are in.
+func (s *Service) libraryPaths(ctx context.Context) ([]string, error) {
+	roots, err := s.loadRootFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
 	named, err := s.store.ReadQueries().ListCatalogRootFolderPaths(ctx)
 	if err != nil {
-		return fmt.Errorf("list catalogued root folders: %w", err)
+		return nil, fmt.Errorf("list catalogued root folders: %w", err)
 	}
 	folders, err := s.store.ReadQueries().ListCatalogFileFolders(ctx)
 	if err != nil {
-		return fmt.Errorf("list catalogued file folders: %w", err)
+		return nil, fmt.Errorf("list catalogued file folders: %w", err)
 	}
 	media, err := s.store.ReadQueries().ListCatalogMediaFolders(ctx)
 	if err != nil {
-		return fmt.Errorf("list catalogued media folders: %w", err)
+		return nil, fmt.Errorf("list catalogued media folders: %w", err)
 	}
-	return download.CheckRemovalOutsideRoots(cfg, downloadID, slices.Concat(roots, named, folders, media))
+	return slices.Concat(roots, named, folders, media), nil
 }
 
 // removesFilesItself reports whether the job's client deletes its items'
@@ -446,9 +462,23 @@ var errNotTheProvenItem = errors.New("the client no longer lists the imported it
 // or replaced is errNotTheProvenItem too; one that only stopped being
 // removable is still the imported item.
 func sameLiveItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) error {
+	live, err := sameListedItem(ctx, client, cfg, proven)
+	if err != nil {
+		return err
+	}
+	if live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
+		return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+	}
+	return nil
+}
+
+// sameListedItem lists the client again and returns the item under the
+// proven one's ID, failing with errNotTheProvenItem when it is gone or
+// another item: its title, path or generation changed.
+func sameListedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) (download.DownloadItem, error) {
 	items, err := client.GetItems(ctx)
 	if err != nil {
-		return fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
+		return download.DownloadItem{}, fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
 	}
 	for _, live := range items {
 		if !sameListedID(cfg.Kind, live.DownloadID, proven.DownloadID) {
@@ -456,12 +486,9 @@ func sameLiveItem(ctx context.Context, client download.Client, cfg domain.Downlo
 		}
 		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||
 			download.Generation(cfg.Kind, live) != download.Generation(cfg.Kind, proven) {
-			return fmt.Errorf("%w: %w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
+			return download.DownloadItem{}, fmt.Errorf("%w: %w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
 		}
-		if live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
-			return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
-		}
-		return nil
+		return live, nil
 	}
-	return fmt.Errorf("%w: %w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
+	return download.DownloadItem{}, fmt.Errorf("%w: %w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
 }

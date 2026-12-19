@@ -392,16 +392,34 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 // nothing changes the library between the proof and the removal. A job
 // authorised before a restart is proven again. fresh is an import that
 // finished in this poll; the client is told an import finished only when
-// the item stays, after the removal was tried, and is not one the recheck
-// found replaced, since telling it (a
-// qBittorrent post-import category) can take the item out of the listing
-// that proves it.
+// the item stays, after the removal was tried, and a recheck of the
+// client, the removal's own or one just before telling it, still lists the
+// imported item under its ID, since telling it (a qBittorrent post-import
+// category) can take the item out of the listing that proves it, or out
+// of the listing of a replacement re-added under the same ID.
+//
+// A client that says telling it does nothing (download.ImportMarker with
+// no post-import category) is neither rechecked nor told. One that moves a
+// marked item to its post-import category is told again, on a later poll
+// that still lists the imported item outside that category: telling it
+// failed, or its recheck could not list the client.
 func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, fresh bool, now time.Time) error {
-	mark, removed := fresh, false
+	postImport, marker := "", false
+	if m, ok := p.client.(download.ImportMarker); ok {
+		postImport, marker = strings.TrimSpace(m.PostImportCategory()), true
+	}
+	noop := marker && postImport == ""
+	mark, removed, rechecked := fresh && !noop, false, false
 	defer func() {
-		if mark && !removed {
-			_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		if !mark || removed {
+			return
 		}
+		if !rechecked {
+			if _, err := sameListedItem(ctx, p.client, p.cfg, item); err != nil {
+				return
+			}
+		}
+		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
 	}()
 	media, known := jobMedia(job)
 	if !known || !a.owns(job) {
@@ -418,6 +436,19 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	cleanup := flagged || open > 0
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
 	if !cleanup && !remove {
+		if !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported &&
+			job.Generation != "" && download.Generation(p.cfg.Kind, item) == job.Generation &&
+			job.ImportedAt.Valid && now.Sub(jobTime(job.ImportedAt.String)) < remarkWindow &&
+			!strings.EqualFold(strings.TrimSpace(item.Category), postImport) {
+			// Still listed by this poll as this job's own item, of its
+			// generation, so not marked: a candidate to tell again. The
+			// poll's listing is a snapshot, so the client is rechecked
+			// before it is told, as for a fresh import. Only for
+			// remarkWindow after the import, so a mark that keeps failing
+			// is not sent forever, and imports older than a post-import
+			// category set since are left alone.
+			mark = true
+		}
 		return s.noRemoval(ctx, p.cfg, job, now)
 	}
 	if !a.loaded(job) {
@@ -441,7 +472,7 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		}
 		if !fresh {
 			p.res.Imported++
-			mark = true
+			mark = !noop
 		}
 		if flagged {
 			if job, err = s.setJobMessage(ctx, job, importCleanupUnfinished, nil, now); err != nil {
@@ -457,6 +488,7 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	}
 	if proof == nil {
 		proof = sameLiveItem(ctx, p.client, p.cfg, item)
+		rechecked = proof == nil
 		if errors.Is(proof, errNotTheProvenItem) {
 			// The item the client lists now was not imported.
 			mark = false
@@ -684,8 +716,19 @@ func (s *Service) refuseFailedDownload(job sqlc.DownloadJob) error {
 // has its progress replaced by the listing, and the grab is recorded as
 // that download's. One the client still lists failed, or does not list,
 // or a listing that fails, leaves the refusal.
-func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.DownloadJob, record func(q *sqlc.Queries) error) error {
+func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.DownloadJob, listing *grabListing, record func(q *sqlc.Queries) error) error {
 	err := s.store.WithTx(ctx, record)
+	if errors.Is(err, errGrabNeedsListing) {
+		// Listed outside the transaction, then recorded again knowing
+		// which item the client has under the grab's ID now.
+		if lerr := listing.list(ctx, g); lerr != nil {
+			// Which item the client has under the ID is not known: the
+			// grab is not recorded, rather than recorded as a new job of
+			// an item the client may already have under another one.
+			return lerr
+		}
+		err = s.store.WithTx(ctx, record)
+	}
 	if !errors.Is(err, errGrabOfFailedDownload) || g.client == nil {
 		return err
 	}
@@ -706,6 +749,45 @@ func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.Dow
 	return err
 }
 
+// remarkWindow is how long after its import an import the client still
+// lists unmarked is told again.
+const remarkWindow = 24 * time.Hour
+
+// errGrabNeedsListing is a grab the client named like a job bound to an
+// item: whether the client still has that item, or replaced it, is known
+// only from a listing.
+var errGrabNeedsListing = errors.New("the grab's job depends on the item the client lists")
+
+// grabListing is the item a client lists under a grab's ID, looked up once
+// when a job bound to an item under that ID could be the grab's.
+type grabListing struct {
+	listed bool
+	// generation is the listed item's, when found is set.
+	generation string
+	found      bool
+}
+
+// list lists the client for the item under the grab's ID. A listing that
+// does not show the item finds nothing, which confirms no job; one that
+// fails is an error.
+func (l *grabListing) list(ctx context.Context, g submittedGrab) error {
+	l.listed = true
+	if g.client == nil {
+		return nil
+	}
+	items, err := g.client.GetItems(ctx)
+	if err != nil {
+		return fmt.Errorf("list %q to record its grab of %q: %w", g.cfg.Name, g.downloadID, err)
+	}
+	for _, item := range items {
+		if sameListedID(g.cfg.Kind, item.DownloadID, g.downloadID) {
+			l.generation, l.found = download.Generation(g.cfg.Kind, item), true
+			return nil
+		}
+	}
+	return nil
+}
+
 // errGrabConflict is a grab the client named like a live job of another
 // target: the client added nothing new for this grab.
 var errGrabConflict = errors.New("the download client named this grab like a download of another movie or series")
@@ -718,7 +800,15 @@ var errGrabConflict = errors.New("the download client named this grab like a dow
 // transaction back. A job past its import may be of an item the client has
 // since replaced under the same name, so the grab gets its own job, which
 // the next listing binds to a new item or, if there is none, ends. A client
-// that names no download creates no job.
+// that names no download creates no job. A job bound to an item is the
+// grab's only while the client lists that item under the ID: one it
+// replaced (removed, and the release added again) is not, and the grab
+// gets its own job for the new item. Telling which needs a listing, done
+// outside the transaction: without one, grabJob fails with
+// errGrabNeedsListing. Only a listing that shows the job's own item under
+// the ID makes the bound job the grab's; one that does not show the item
+// yet gives the grab its own job, which the next listing binds, and one
+// that fails records no grab.
 //
 // since is when the grab began, before the client was asked to add it. A
 // poll that listed the new item before the grab was recorded created an
@@ -726,7 +816,7 @@ var errGrabConflict = errors.New("the download client named this grab like a dow
 // the grab's, and takes its target and details, while no import has
 // started on it and it names no other target.
 func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID string, mediaType domain.MediaType, target jobs.Details,
-	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, since, now time.Time) (sqlc.DownloadJob, error) {
+	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, listing *grabListing, since, now time.Time) (sqlc.DownloadJob, error) {
 	if strings.TrimSpace(downloadID) == "" {
 		return sqlc.DownloadJob{}, nil
 	}
@@ -765,6 +855,19 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 			domain.DownloadJobImporting, domain.DownloadJobImportBlocked}, domain.DownloadJobState(job.State))
 		if !open {
 			continue
+		}
+		if job.Generation != "" {
+			if !listing.listed {
+				return sqlc.DownloadJob{}, errGrabNeedsListing
+			}
+			if !listing.found || listing.generation != job.Generation {
+				// The client does not list the job's item under the ID: it
+				// replaced it, or the new item is not listed yet. The grab
+				// gets its own job, which the next listing binds to
+				// whatever item the client has; one the client never adds
+				// ends.
+				continue
+			}
 		}
 		if !sameGrabTarget(job, mediaType, target) {
 			return sqlc.DownloadJob{}, fmt.Errorf("%w: %s is download job %d", errGrabConflict, downloadID, job.ID)

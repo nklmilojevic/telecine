@@ -288,7 +288,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		if len(res.GrabErrors) > 0 {
 			// Such as a queue it could not read, without which nothing
 			// was grabbed: not the same as nothing approved.
-			msg += fmt.Sprintf("; %d not grabbed: %s", len(res.GrabErrors), strings.Join(res.GrabErrors, "; "))
+			msg += fmt.Sprintf("; %d error(s) during grab evaluation: %s", len(res.GrabErrors), strings.Join(res.GrabErrors, "; "))
 		}
 		return msg, nil
 	})
