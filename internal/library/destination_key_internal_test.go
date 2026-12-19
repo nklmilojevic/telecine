@@ -71,3 +71,47 @@ func TestANameThatIsNotUTF8TellsNoRule(t *testing.T) {
 		}
 	}
 }
+
+// A folder that folds case folds it fully, as ext4 and f2fs casefolding
+// do: names equal under full Unicode case folding, in either
+// normalization form and but for default-ignorable code points, share a
+// key, and a folder that does not fold keeps them apart.
+func TestAFoldingRuleKeysNamesByFullCaseFolding(t *testing.T) {
+	pairs := [][2]string{
+		{"/m/Stra\u00dfe", "/m/STRASSE"},
+		{"/m/Stra\u00dfe", "/m/STRA\u1e9eE"},
+		{"/m/\u03a3\u03bf\u03c6\u03b9\u03b1\u03c2", "/m/\u03c3\u03bf\u03c6\u03b9\u03b1\u03c3"},
+		{"/m/Am\u00e9lie Stra\u00dfe", "/m/AME\u0301LIE STRASSE"},
+		{"/m/Dune", "/m/Du\u200dne"},
+	}
+	folding := spellingRules{foldsCase: true, foldsForm: true}
+	for _, p := range pairs {
+		if folding.key(p[0]) != folding.key(p[1]) {
+			t.Errorf("%q and %q have two keys in a folder that folds case", p[0], p[1])
+		}
+		if (spellingRules{}).key(p[0]) == (spellingRules{}).key(p[1]) {
+			t.Errorf("%q and %q share a key in a folder that folds nothing", p[0], p[1])
+		}
+	}
+}
+
+// An ext4 folder with the casefold flag names Straße and STRASSE as one
+// entry: a batch's keys of the two are one.
+func TestACasefoldedDestinationKeysTheSharpSAsItsExpansion(t *testing.T) {
+	dir := t.TempDir() + "/casefolded"
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := ownRulesOf
+	t.Cleanup(func() { ownRulesOf = old })
+	ownRulesOf = func(d string) (spellingRules, bool, bool) {
+		if d == dir {
+			return spellingRules{foldsCase: true, foldsForm: true}, true, true
+		}
+		return spellingRules{}, true, true
+	}
+	keys := NewDestinationKeys()
+	if keys.Key(dir+"/Stra\u00dfe") != keys.Key(dir+"/STRASSE") {
+		t.Fatal("Straße and STRASSE have two keys in a casefolded folder")
+	}
+}
