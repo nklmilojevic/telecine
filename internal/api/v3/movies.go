@@ -662,6 +662,8 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	planned := make([]plannedEditorUpdate, 0, len(req.MovieIDs))
+	destinations := make(map[string]int64, len(req.MovieIDs))
+	destinationKeys := library.NewDestinationKeys()
 	seenMovieIDs := make(map[int64]struct{}, len(req.MovieIDs))
 	for _, movieID := range req.MovieIDs {
 		if _, dup := seenMovieIDs[movieID]; dup {
@@ -681,6 +683,11 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		updated := edit(*existing)
 
 		if err := s.library.ValidateMovieUpdate(ctx, updated, moveFiles); err != nil {
+			if errors.Is(err, library.ErrMovieMoveFailed) {
+				// Refused before anything moved: the request, not the server.
+				writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+				return
+			}
 			s.writeMovieMutationError(w, err, MovieResource{
 				ID:               updated.ID,
 				TMDBID:           updated.TMDBID,
@@ -689,6 +696,18 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 				Path:             updated.Path,
 			})
 			return
+		}
+
+		// Two moves to one folder pass each check alone; the second would
+		// fail only after the first moved. Spellings the destination's
+		// filesystem tells apart are different folders.
+		if moveFiles && filepath.Clean(updated.Path) != filepath.Clean(existing.Path) {
+			key := destinationKeys.Key(updated.Path)
+			if other, taken := destinations[key]; taken {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("Movies %d and %d would both move to %q", other, updated.ID, updated.Path), s.redactor)
+				return
+			}
+			destinations[key] = updated.ID
 		}
 
 		planned = append(planned, plannedEditorUpdate{

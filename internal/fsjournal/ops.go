@@ -628,7 +628,7 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if err := dirsSynced(fsys, root, filepath.Dir(o.recycle), true, j.mirroredMode(o, root)); err != nil {
+	if err := dirsSynced(fsys, root, filepath.Dir(o.recycle), true, binDirMode); err != nil {
 		return err
 	}
 	for tries := 0; ; tries++ {
@@ -648,29 +648,10 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	return j.finishRecycled(o, held)
 }
 
-// mirroredMode returns the mode of a directory made in the bin at
-// binRoot for the recycle op o: that of the folder it mirrors below the
-// source's root, so a folder only the service could enter stays private
-// there, or 0700 when that folder is gone. The service keeps full access,
-// and others get none: ancestors above the source's root may have kept a
-// folder from them that its own mode opens.
-func (j *Journal) mirroredMode(o *op, binRoot string) func(string) fs.FileMode {
-	return func(dir string) fs.FileMode {
-		srcRoot, err := j.rootOf(o.src)
-		if err != nil {
-			return 0o700
-		}
-		rel, err := filepath.Rel(binRoot, dir)
-		if err != nil || !filepath.IsLocal(rel) {
-			return 0o700
-		}
-		info, err := j.fs.Lstat(filepath.Join(srcRoot, rel))
-		if err != nil || !info.IsDir() {
-			return 0o700
-		}
-		return info.Mode().Perm()&0o750 | 0o700
-	}
-}
+// binDirMode is the mode of a directory a recycle makes in the bin. Only
+// the service may enter it: neither the group the bin gives it nor others
+// were granted the source folder by the ancestors that guarded it.
+func binDirMode(string) fs.FileMode { return 0o700 }
 
 // errRecycleTargetTaken means a file the op did not put there occupies its
 // recycle target.
@@ -881,6 +862,14 @@ func (j *Journal) probeRecycle(o *op) error {
 	if err := j.removeRecycleProbes(o, false); err != nil {
 		return err
 	}
+	// The recycle flushes the bin directory its file enters, and a probe
+	// is only ever made in a directory that can be flushed, so a rollback
+	// need not flush one it cannot open.
+	if err := syncDirs(fsys, dir); errors.Is(err, fs.ErrPermission) {
+		return refuse("recycle bin directory %q cannot be flushed: %v", dir, err)
+	} else if err != nil {
+		return err
+	}
 	local := recycleProbePath(filepath.Dir(file), o)
 	f, err := fsys.CreateExcl(local, 0o600)
 	if err != nil {
@@ -891,8 +880,25 @@ func (j *Journal) probeRecycle(o *op) error {
 	}
 	probe := recycleProbePath(dir, o)
 	err = renameNoReplaceOrLink(fsys, local, probe)
-	if err == nil || !isEXDEV(err) {
-		// One filesystem: the recycle is a rename, which keeps everything.
+	if err == nil {
+		// One filesystem: the recycle is a rename, which keeps everything,
+		// and then flushes the renamed file, which needs it opened.
+		if err := j.removeRecycleProbes(o, false); err != nil {
+			return err
+		}
+		// Flushed now as finishing will flush it: a failure fails Apply
+		// rather than the commit's cleanup.
+		info, err := fsys.Lstat(file)
+		if err != nil {
+			return err
+		}
+		err = syncFile(fsys, file, info)
+		if errors.Is(err, fs.ErrPermission) {
+			return refuse("%q cannot be read to flush it into the recycle bin: %v", file, err)
+		}
+		return err
+	}
+	if !isEXDEV(err) {
 		// Any other failure would stop the recycle after the commit.
 		return errors.Join(err, j.removeRecycleProbes(o, false))
 	}
@@ -1002,7 +1008,16 @@ func (j *Journal) removeRecycleProbes(o *op, rollback bool) error {
 		if !removed && (!rollback || i == 0 || dir != probed) {
 			continue
 		}
-		if err := syncDirs(j.fs, dir); err != nil && (removed || !errors.Is(err, fs.ErrNotExist)) {
+		err = syncDirs(j.fs, dir)
+		if !removed && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission)) {
+			// probeRecycle makes no probe in a directory it cannot flush,
+			// so one it cannot open now held none unless its mode changed
+			// since; then an unflushed removal can at worst bring back an
+			// empty probe after power loss, which holds no file. It must
+			// not hold the rollback open.
+			err = nil
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -1313,7 +1328,7 @@ func (j *Journal) keptInHold(o *op, why, cause error) error {
 // removes only what it can prove the op published: a link of its source, or
 // its recorded copy still holding the recorded bytes. stashed is the retire
 // op that moves the file previously at o.dst aside, if any.
-func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
+func (j *Journal) undo(ctx context.Context, groupID string, o, stashed *op) error {
 	fsys := j.fs
 	switch o.kind {
 	case KindPlace:
@@ -1433,6 +1448,10 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 					return err
 				}
 				return syncNearest(fsys, filepath.Dir(o.dst))
+			}
+			if o.publishesTemp(groupID) {
+				// An unpublished temp an earlier rollback already removed.
+				return syncNearest(fsys, filepath.Dir(o.src))
 			}
 			return refuse("%q is missing and %q is not the renamed entry", o.src, o.dst)
 		}
@@ -1636,7 +1655,11 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 				stashed = other
 			}
 		}
-		if _, err := report.settle(ctx, groupID, o, o.dst, j.undo(ctx, o, stashed)); err != nil {
+		err := j.undo(ctx, groupID, o, stashed)
+		if err == nil && o.publishesTemp(groupID) {
+			err = j.removeUnpublishedTemp(o)
+		}
+		if _, err := report.settle(ctx, groupID, o, o.dst, err); err != nil {
 			return err
 		}
 	}
@@ -1656,6 +1679,36 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 		}
 	}
 	return nil
+}
+
+// publishesTemp reports whether o is the rename of group that publishes
+// the temp the group created for its destination with CreateTemp. Only
+// that file is the group's own: a source merely named like a temp is not.
+func (o *op) publishesTemp(group string) bool {
+	return o.kind == KindRename && o.src == publishTempPath(o.dst, group)
+}
+
+// removeUnpublishedTemp removes the temp file the rolled-back rename o was
+// to publish, which publishesTemp proves the group created: once the
+// rename is undone nothing names it, and the next Recover would only sweep
+// it. Only the recorded file is removed; anything else at its name is left.
+func (j *Journal) removeUnpublishedTemp(o *op) error {
+	fsys := j.fs
+	info, ok, err := exists(fsys, o.src)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// A retry after an unlink whose sync failed: make it durable.
+		return syncNearest(fsys, filepath.Dir(o.src))
+	}
+	if !o.srcID.statMatches(fsys, info) {
+		return nil
+	}
+	if err := fsys.Remove(o.src); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return syncDirs(fsys, filepath.Dir(o.src))
 }
 
 // syncTree flushes every regular file and directory under dir, children

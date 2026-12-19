@@ -123,3 +123,41 @@ func TestPendingRemovalsAcceptsAHardLinkAndAnUnrelatedFile(t *testing.T) {
 		}
 	}
 }
+
+// A removal that has parked its file in its hold takes it from there once
+// replayed, and an upgrade in place restores its held original on a
+// rollback: a row the migration wrote at a hold would name nothing.
+func TestPendingRemovalsRefusesAFileParkedInTheHoldOfAnOpenOp(t *testing.T) {
+	ctx := context.Background()
+	dir, st, write, _ := pendingWorld(t)
+	removedHold := filepath.Join(dir, "a", ".telecine-source-1", "removed.mkv")
+	retiredHold := filepath.Join(dir, "b", ".telecine-source-2", "old.mkv")
+	keeper := filepath.Join(dir, "b", "old.mkv")
+	for _, p := range []string{removedHold, retiredHold, keeper} {
+		write(p)
+	}
+	for _, op := range []sqlc.InsertFileOpParams{
+		{GroupID: "delete", Kind: "remove", Src: filepath.Join(dir, "a", "removed.mkv"), HoldPath: removedHold},
+		{GroupID: "in-place", Kind: "retire", Src: keeper, Dst: keeper, HoldPath: retiredHold},
+	} {
+		op.Seq, op.MediaType, op.MediaID, op.Roots, op.SrcIdentity, op.DstIdentity, op.CreatedAt = 1, "movie", 1, "[]", "{}", "{}", "2026-12-18T00:00:00Z"
+		if _, err := st.WriteQueries().InsertFileOp(ctx, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The delete committed, so its removal parked the file after the
+	// commit; the upgrade in place has not, and can still restore its own.
+	if _, err := st.WriteQueries().CommitFileOpGroup(ctx, "delete"); err != nil {
+		t.Fatal(err)
+	}
+
+	pending := migrationfiles.NewPendingRemovals(st.WriteQueries())
+	for _, path := range []string{removedHold, retiredHold} {
+		if err := pending.Refuse(ctx, path); !errors.Is(err, migrationfiles.ErrRemovalPending) {
+			t.Errorf("Refuse(%q) = %v; want a file parked in an open op's hold refused", path, err)
+		}
+	}
+	if err := pending.Refuse(ctx, keeper); err != nil {
+		t.Errorf("Refuse(%q) = %v; want an in-place upgrade's keeper migrated", keeper, err)
+	}
+}

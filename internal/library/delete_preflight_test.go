@@ -2,6 +2,7 @@ package library_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,7 +98,7 @@ func TestDeleteMovieKeepsAPrivateFolderPrivateInTheRecycleBin(t *testing.T) {
 
 // A folder the library shares with everyone is not shared from the bin:
 // ancestors above the root may have kept it private, which the bin does
-// not repeat. Folders the bin makes stay within 0750.
+// not repeat. Folders the bin makes are the service's alone.
 func TestDeleteMovieDoesNotOpenAFolderToOthersInTheRecycleBin(t *testing.T) {
 	e := newMoveEnv(t, nil)
 	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
@@ -113,8 +114,8 @@ func TestDeleteMovieDoesNotOpenAFolderToOthersInTheRecycleBin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o750 {
-		t.Fatalf("recycled folder has mode %v; want 0750", perm)
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("recycled folder has mode %v; want 0700", perm)
 	}
 	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
 }
@@ -269,6 +270,48 @@ func TestDeleteMovieRefusesARecycleBinInsideTheFolderItDeletes(t *testing.T) {
 		t.Fatalf("movie after a refused delete: %v", err)
 	}
 	assertContent(t, video, "video")
+}
+
+// A bin spelled with another case than the folder it is in names that
+// folder on a volume that folds case: the delete is refused as for a bin
+// inside the folder, before the catalog changes.
+func TestDeleteMovieRefusesARecycleBinInsideTheFolderItDeletesUnderAnotherCase(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	alias := filepath.Join(filepath.Dir(e.src), strings.ToUpper(filepath.Base(e.src)))
+	if info, err := os.Stat(alias); err != nil || !sameDir(t, info, e.src) {
+		t.Skip("the volume does not fold case")
+	}
+	e.storeRecycleBin(filepath.Join(alias, "bin"))
+	video := e.cataloguedFile()
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil {
+		t.Fatal("DeleteMovie recycled a folder into a bin inside it")
+	}
+	if _, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil {
+		t.Fatalf("movie after a refused delete: %v", err)
+	}
+	assertContent(t, video, "video")
+	if _, err := os.Lstat(filepath.Join(e.src, "bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("bin inside the movie folder: %v; want none made", err)
+	}
+}
+
+// The same file check for a bin spelled with another case than the folder
+// of the file it deletes.
+func TestDeleteMovieFileRefusesARecycleBinInsideTheMoviesFolderUnderAnotherCase(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	alias := filepath.Join(filepath.Dir(e.src), strings.ToUpper(filepath.Base(e.src)))
+	if info, err := os.Stat(alias); err != nil || !sameDir(t, info, e.src) {
+		t.Skip("the volume does not fold case")
+	}
+	e.storeRecycleBin(filepath.Join(alias, ".recycle"))
+	video := e.cataloguedFile()
+	e.assertRefusedBeforeCommit(e.svc.DeleteMovieFile(e.ctx, e.fileID), video)
+}
+
+func sameDir(t *testing.T, info os.FileInfo, dir string) bool {
+	t.Helper()
+	other, err := os.Stat(dir)
+	return err == nil && os.SameFile(info, other)
 }
 
 func TestDeleteMovieFileRefusesToRecycleAFileItCannotRead(t *testing.T) {
@@ -503,10 +546,48 @@ func TestDeleteMovieFileRefusesARecycleBinOnAnotherFilesystemWithoutInodesForIts
 	e.assertRefusedBeforeCommit(err, video)
 }
 
+// A recycle within the filesystem renames the file, but adds the folders
+// the bin lacks while the file's hold folder still stands: one free inode
+// is not enough when the movie's folder is new to the bin.
+func TestDeleteMovieFileRefusesARecycleBinOnItsFilesystemWithoutInodesForItsFolder(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	if err := os.Mkdir(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.storeRecycleBin(bin)
+	library.FakeVolumes(t, func(string) (uint64, uint64, uint64, uint64) { return 1, 1 << 30, 100, 1 })
+	video := e.cataloguedFile()
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "inodes") {
+		t.Fatalf("DeleteMovieFile = %v, want a refusal for inodes", err)
+	}
+	e.assertRefusedBeforeCommit(err, video)
+}
+
+// The hold folder and the folder the bin adds are all the inodes a recycle
+// within the filesystem takes.
+func TestDeleteMovieFileRecyclesOnItsFilesystemWithInodesForTheHoldAndItsFolder(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	if err := os.Mkdir(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.storeRecycleBin(bin)
+	library.FakeVolumes(t, func(string) (uint64, uint64, uint64, uint64) { return 1, 1 << 30, 100, 2 })
+	video := e.cataloguedFile()
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile = %v", err)
+	}
+	assertContent(t, filepath.Join(bin, filepath.Base(filepath.Dir(video)), filepath.Base(video)), "video")
+}
+
 // The folder the copy adds and the file it copies are all the inodes it
 // takes.
 func TestDeleteMovieFileRecyclesToAnotherFilesystemWithInodesForItsFolderAndFile(t *testing.T) {
-	e := newMoveEnv(t, nil)
+	e := newMoveEnv(t, func(rootB string) fsjournal.FS {
+		return hookfs.CrossDevice(filepath.Join(filepath.Dir(rootB), "recycle"), nil)
+	})
 	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
 	if err := os.Mkdir(bin, 0o750); err != nil {
 		t.Fatal(err)
@@ -549,4 +630,162 @@ func TestDeleteMovieFileRefusesARecycleBinFolderItCannotRead(t *testing.T) {
 		t.Fatalf("DeleteMovieFile = %v, want a refusal for read access to the bin", err)
 	}
 	e.assertRefusedBeforeCommit(err, video)
+}
+
+// A folder its own group may read is not opened to the group the bin gives
+// the folder it makes, which may be another one: the bin's folders are the
+// service's alone.
+func TestDeleteMovieDoesNotOpenAFolderToTheRecycleBinsGroup(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := -1
+	for _, g := range groups {
+		if g != os.Getegid() {
+			other = g
+			break
+		}
+	}
+	if other < 0 {
+		t.Skip("the user is in one group only")
+	}
+	if err := os.Chown(e.src, -1, other); err != nil {
+		t.Skipf("give the folder group %d: %v", other, err)
+	}
+	if err := os.Chmod(e.src, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(bin, "Arrival (2016)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		t.Fatalf("recycled folder has mode %v; the bin's group need not be the folder's group %d", perm, other)
+	}
+	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
+}
+
+// A bin that is a bind mount of a folder below the movie's folder shares
+// no ancestor with it: the delete is refused before the catalog changes.
+func TestDeleteMovieRefusesARecycleBinThatIsAnAliasOfAFolderInside(t *testing.T) {
+	for _, folder := range []bool{true, false} {
+		t.Run(map[bool]string{true: "movie", false: "file"}[folder], func(t *testing.T) {
+			e := newMoveEnv(t, nil)
+			inside := filepath.Join(e.src, "extras")
+			bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+			for _, d := range []string{inside, bin} {
+				if err := os.Mkdir(d, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.storeRecycleBin(bin)
+			library.FakeDirAlias(t, bin, inside)
+			video := e.cataloguedFile()
+			if folder {
+				if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil || !strings.Contains(err.Error(), "of the media being deleted") {
+					t.Fatalf("DeleteMovie = %v, want the bin inside the folder refused", err)
+				}
+				if _, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil {
+					t.Fatalf("movie after a refused delete: %v", err)
+				}
+				assertContent(t, video, "video")
+				return
+			}
+			e.assertRefusedBeforeCommit(e.svc.DeleteMovieFile(e.ctx, e.fileID), video)
+		})
+	}
+}
+
+// A folder of the movie's tree the service cannot list, as a NAS's root-
+// owned thumbnail folder is, does not stop deleting one of its files.
+func TestDeleteMovieFileRecyclesBesideAFolderItCannotList(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root lists any folder")
+	}
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	private := filepath.Join(e.src, "@eaDir")
+	if err := os.Mkdir(private, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(private, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(private, 0o750) })
+	video := e.cataloguedFile()
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile = %v", err)
+	}
+	assertContent(t, filepath.Join(bin, filepath.Base(e.src), filepath.Base(video)), "video")
+}
+
+// A folder the bin already has for a file of the movie, below the movie's
+// own folder in the bin, may be a bind mount of another folder of the
+// movie: the file would be recycled back into the tree being deleted, so
+// the delete is refused before the catalog changes.
+func TestDeleteMovieRefusesABinSubfolderThatIsAnAliasOfAnotherFolderInside(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	mirrored := filepath.Join(bin, filepath.Base(e.src), "extras")
+	other := filepath.Join(e.src, "other")
+	for _, d := range []string{mirrored, other, filepath.Join(e.src, "extras")} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extra := filepath.Join(e.src, "extras", "video.mkv")
+	if err := os.WriteFile(extra, []byte("extra"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	e.storeRecycleBin(bin)
+	library.FakeDirAlias(t, mirrored, other)
+	video := e.cataloguedFile()
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil || !strings.Contains(err.Error(), "of the media being deleted") {
+		t.Fatalf("DeleteMovie = %v, want the bin subfolder inside the movie refused", err)
+	}
+	if _, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil {
+		t.Fatalf("movie after a refused delete: %v", err)
+	}
+	assertContent(t, video, "video")
+	assertContent(t, extra, "extra")
+}
+
+// A folder delete with many folders looks each folder of the tree up once,
+// each bin folder its files go to once, and the folders the bin folders
+// share once, not once for every file's bin folder.
+func TestDeleteMovieLooksUpEachBinFolderOnce(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	const n = 40
+	for i := range n {
+		sub := fmt.Sprintf("extras-%03d", i)
+		if err := os.MkdirAll(filepath.Join(e.src, sub), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(e.src, sub, "clip.mkv"), []byte("clip"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(bin, filepath.Base(e.src), sub), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.storeRecycleBin(bin)
+	stats := library.CountDirStats(t)
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("DeleteMovie = %v", err)
+	}
+	depth := len(strings.Split(filepath.Clean(bin), string(filepath.Separator)))
+	if limit := 2*(n+1) + depth + 4; *stats > limit {
+		t.Fatalf("looked up %d folders for %d tree folders and bin folders; want at most %d", *stats, n+1, limit)
+	}
 }

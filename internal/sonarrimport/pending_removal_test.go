@@ -77,3 +77,38 @@ func TestMigrationRefusesAnEpisodeFileAPendingOpStillChanges(t *testing.T) {
 }
 
 func elsewhere(string, string, string) string { return "/elsewhere/file.mkv" }
+
+// An episode file a migration catalogued already is reused unchanged on a
+// later run, and the run links its episodes to it again: that row is
+// refused as a new one is while a pending op still removes the file.
+func TestMigrationRefusesAnUnchangedEpisodeFileAPendingOpStillRemoves(t *testing.T) {
+	ctx := context.Background()
+	for _, dryRun := range []bool{false, true} {
+		t.Run(map[bool]string{false: "run", true: "dry run"}[dryRun], func(t *testing.T) {
+			tvRoot := filepath.Join(t.TempDir(), "tv")
+			video := filepath.Join(tvRoot, "Frieren", "Season 01", "Frieren - S01E01.mkv")
+			dbPath, configXMLPath, _ := buildSyntheticSonarrV4FixtureAt(t, tvRoot)
+			writeMediaFile(t, video)
+			st, targetDB := openTempStore(t)
+			opts := sonarrimport.Options{FromDB: dbPath, ConfigXML: configXMLPath, TargetDB: targetDB, TargetStore: st}
+			if _, err := sonarrimport.Run(ctx, opts); err != nil {
+				t.Fatal(err)
+			}
+			q := st.WriteQueries()
+			if _, err := q.InsertFileOp(ctx, sqlc.InsertFileOpParams{
+				GroupID: "pending", Seq: 1, MediaType: "series", MediaID: 99, Kind: "remove",
+				Src: video, Roots: "[]", SrcIdentity: "{}", DstIdentity: "{}", CreatedAt: "2026-12-17T00:00:00Z",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.CommitFileOpGroup(ctx, "pending"); err != nil {
+				t.Fatal(err)
+			}
+
+			opts.DryRun = dryRun
+			if _, err := sonarrimport.Run(ctx, opts); !errors.Is(err, sonarrimport.ErrRemovalPending) {
+				t.Fatalf("second migration = %v, want ErrRemovalPending", err)
+			}
+		})
+	}
+}

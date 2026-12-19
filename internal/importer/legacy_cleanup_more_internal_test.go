@@ -3,6 +3,7 @@ package importer
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,7 +27,12 @@ func TestStartupRetiresALegacySourceRemovalWhoseNameALaterDownloadReused(t *test
 	a := e.action(pendingCleanupKindSource, source, subtitle)
 	a.IsSidecar = true
 	// The old code unlinked the moved subtitle and removed its hold; a new
-	// download wrote another subtitle at the same name.
+	// download wrote another subtitle at the same name. The original's
+	// inode stays allocated under another name, so the new file cannot
+	// reuse it.
+	if err := os.Rename(source, source+".elsewhere"); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(source, []byte("a newer english"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +41,36 @@ func TestStartupRetiresALegacySourceRemovalWhoseNameALaterDownloadReused(t *test
 	e.finished(e.startup(""), key, nil, subtitle, source)
 	if got, err := os.ReadFile(source); err != nil || string(got) != "a newer english" {
 		t.Fatalf("the reused name holds %q, %v", got, err)
+	}
+}
+
+// A moved source the old code never parked, edited in place since, is
+// still the original file: its changed bytes are not in the library, so
+// the cleanup stays pending and reported rather than dropped.
+func TestStartupKeepsALegacySourceRemovalWhoseSourceWasEditedInPlace(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	e.catalogEpisode(video)
+	subtitle := e.write(season+"Severance - S01E01.en.srt", "english")
+	source := e.write("downloads/S/episode.en.srt", "english")
+	a := e.action(pendingCleanupKindSource, source, subtitle)
+	a.IsSidecar = true
+	f, err := os.OpenFile(source, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(", edited"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+	e.keptUnchanged(e.startup(""), key, subtitle, source)
+	if got, err := os.ReadFile(source); err != nil || string(got) != "english, edited" {
+		t.Fatalf("the edited source holds %q, %v", got, err)
 	}
 }
 
@@ -972,4 +1008,56 @@ func TestStartupKeepsALeftoverStageInADirectoryItCannotWrite(t *testing.T) {
 	if n, err := countOpenFileOps(e); err != nil || n != 0 {
 		t.Fatalf("open file ops = %d, %v; want none", n, err)
 	}
+}
+
+// A source whose inode matches the recorded one under another device
+// number, as after a remount of a filesystem whose device is assigned per
+// mount, is not proven to be another file: an edit of it keeps the
+// cleanup.
+func TestAnEditedSourceUnderANewDeviceNumberIsNotProvenAnotherFile(t *testing.T) {
+	e := newLegacyEnv(t)
+	source := e.write("downloads/S/episode.en.srt", "english")
+	id := *e.identity(source)
+	dev, ino, ok := strings.Cut(id.SysID, ":")
+	if !ok {
+		t.Skipf("no device and inode in %q", id.SysID)
+	}
+	id.SysID = dev + "1:" + ino
+	if err := os.WriteFile(source, []byte("english, edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	found, other, why := sourceHolds(e.ctx, source, id)
+	if !found || other || why == "" {
+		t.Fatalf("sourceHolds = %v, %v, %q; want the edit kept as not proven another file", found, other, why)
+	}
+}
+
+// A file at the source's name with the recorded device and inode but other
+// bytes may be the original edited or a new file that reused the inode
+// number; neither is proven, so the cleanup stays, and the report says how
+// to release it. Moving the file away releases it.
+func TestALegacySourceWithItsInodeNumberReusedIsKeptUntilItIsMoved(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	e.catalogEpisode(video)
+	subtitle := e.write(season+"Severance - S01E01.en.srt", "english")
+	source := e.write("downloads/S/episode.en.srt", "english")
+	a := e.action(pendingCleanupKindSource, source, subtitle)
+	a.IsSidecar = true
+	if err := os.WriteFile(source, []byte("a newer english"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+	r := e.startup("")
+	e.keptUnchanged(r, key, subtitle, source)
+	if !strings.Contains(fmt.Sprint(r.Problems), "move or delete it") {
+		t.Fatalf("problems = %+v; want them to say how to release the cleanup", r.Problems)
+	}
+
+	if err := os.Rename(source, source+".mine"); err != nil {
+		t.Fatal(err)
+	}
+	e.finished(e.startup(""), key, nil, subtitle)
 }

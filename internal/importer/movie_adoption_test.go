@@ -3,6 +3,7 @@ package importer_test
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -170,6 +171,72 @@ func TestAnAdoptedHardLinkThatCannotBeSyncedIsNotCatalogued(t *testing.T) {
 	}
 }
 
+// A staged link's folder may be as new as the link: the library folder
+// that names it is flushed too before the catalog names the link.
+func TestAnAdoptedHardLinkWhoseFolderEntryCannotBeSyncedIsNotCatalogued(t *testing.T) {
+	env := setupTestEnv(t)
+	release, video, dest := stagedLink(t, env)
+	imp := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.FS = failDirSync{FS: fsjournal.OS{}, dir: filepath.Dir(filepath.Dir(dest))}
+	})
+	if _, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, "")); !errors.Is(err, errAdoptSync) {
+		t.Fatalf("import = %v; want the failed sync of the folder that names the adopted link's folder", err)
+	}
+	if !sameTestFile(t, video, dest) {
+		t.Fatal("the failed adoption removed or replaced the staged link")
+	}
+	if n := movieRowCount(t, env); n != 0 {
+		t.Fatalf("catalog rows = %d; want an unsynced folder's link left uncatalogued", n)
+	}
+}
+
+// permDirSync fails the sync of the directory named dir as a directory the
+// service may search but not read fails it.
+type permDirSync struct {
+	fsjournal.FS
+	dir string
+}
+
+type permDirSyncDir struct {
+	fsjournal.Dir
+	dir string
+}
+
+func (f permDirSync) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	d, err := f.FS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	return permDirSyncDir{Dir: d, dir: f.dir}, nil
+}
+
+func (d permDirSyncDir) Sync() error {
+	if filepath.Clean(d.Name()) == d.dir {
+		return &os.PathError{Op: "fsync", Path: d.dir, Err: fs.ErrPermission}
+	}
+	return d.Dir.Sync()
+}
+
+// A folder above the staged link that the service may search but not
+// flush leaves the link's folder entry unproven: the link stays
+// uncatalogued.
+func TestAnAdoptedHardLinkUnderAFolderItCannotFlushIsNotCatalogued(t *testing.T) {
+	env := setupTestEnv(t)
+	release, video, dest := stagedLink(t, env)
+	imp := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.FS = permDirSync{FS: fsjournal.OS{}, dir: filepath.Dir(filepath.Dir(dest))}
+	})
+	if _, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, "")); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("import = %v; want the folder it cannot flush to stop the adoption", err)
+	}
+	if !sameTestFile(t, video, dest) {
+		t.Fatal("the failed adoption removed or replaced the staged link")
+	}
+	if n := movieRowCount(t, env); n != 0 {
+		t.Fatalf("catalog rows = %d; want the link left uncatalogued", n)
+	}
+}
+
 // A download that is the catalogued file itself, or a folder holding it,
 // has no second name for the client's removal to leave: proof needs the
 // catalogued entry outside what the client would delete.
@@ -224,5 +291,27 @@ func TestAMoveThatAdoptedAStagedLinkProvesADownloadLeftAsRecorded(t *testing.T) 
 	writeOld(t, filepath.Join(release, "movie.nfo"), "edited", env.now.Add(-time.Minute))
 	if err := proveMovieDownload(t, env, imp, release); !errors.Is(err, importer.ErrDownloadNotProven) {
 		t.Fatalf("removal proof = %v; want the changed NFO to keep the download", err)
+	}
+}
+
+// A move that adopted a staged link proves its download through the files
+// later upgrades replaced the adopted one with, as a placement does: the
+// download has no video left to import again.
+func TestAMoveThatAdoptedAStagedLinkIsProvenAfterAnUpgrade(t *testing.T) {
+	env := setupTestEnv(t)
+	release, _, dest := stagedLink(t, env, "movie.nfo")
+	imp := newTestImporter(env)
+	res, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, importer.TransferModeMove))
+	if err != nil || !res.Transfer.AlreadyPresent || res.DestinationPath != dest {
+		t.Fatalf("import = %+v, %v; want the staged link adopted", res, err)
+	}
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.2160p.WEB-DL.x265-NEW.mkv")
+	generateTestVideo(t, next, 3, env.now.Add(-time.Minute))
+	upgrade := importOnce(t, imp, env, "dl-new", filepath.Dir(next), importer.TransferModeCopy)
+	if _, err := os.Lstat(dest); upgrade.DestinationPath != dest && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("adopted file after the upgrade: %v; want it replaced", err)
+	}
+	if err := proveMovieDownload(t, env, imp, release); err != nil {
+		t.Fatalf("removal proof = %v; want the upgrade to stand for the adopted file", err)
 	}
 }

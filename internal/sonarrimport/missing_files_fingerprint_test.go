@@ -3,6 +3,7 @@ package sonarrimport_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -72,6 +73,19 @@ func TestMissingFilesFingerprintIsBoundToTheSourceRows(t *testing.T) {
 // reviewed fingerprint, and the import writes nothing.
 func TestALiveMissingFileReplacedSincePreviewIsRefused(t *testing.T) {
 	const key = "live-fingerprint-key"
+	// The episode file is deliberately absent, under a root of the test's
+	// own, so no file on the machine running it stands in for it.
+	tvRoot := filepath.Join(t.TempDir(), "tv")
+	seriesPath := filepath.Join(tvRoot, "Game of Thrones")
+	jsonString := func(s string) string {
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	rootJSON, seriesJSON := jsonString(tvRoot), jsonString(seriesPath)
+	fileJSON := jsonString(filepath.Join(seriesPath, "Season 01", "S01E01.mkv"))
 	var fileID atomic.Int64
 	fileID.Store(301)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +96,7 @@ func TestALiveMissingFileReplacedSincePreviewIsRefused(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v3/rootfolder":
-			_, _ = w.Write([]byte(`[{"id":1,"path":"/tv","accessible":true}]`))
+			_, _ = fmt.Fprintf(w, `[{"id":1,"path":%s,"accessible":true}]`, rootJSON)
 		case "/api/v3/tag", "/api/v3/indexer", "/api/v3/downloadclient", "/api/v3/notification", "/api/v3/importlistexclusion":
 			_, _ = w.Write([]byte(`[]`))
 		case "/api/v3/qualityprofile":
@@ -92,11 +106,11 @@ func TestALiveMissingFileReplacedSincePreviewIsRefused(t *testing.T) {
 		case "/api/v3/config/host":
 			_, _ = w.Write([]byte(`{"apiKey":"` + key + `"}`))
 		case "/api/v3/series":
-			_, _ = w.Write([]byte(`[{"id":11,"tvdbId":121361,"title":"Game of Thrones","year":2011,"status":"ended","seriesType":"standard","monitored":true,"seasonFolder":true,"path":"/tv/Game of Thrones","rootFolderPath":"/tv","qualityProfileId":3,"tags":[],"added":"2024-01-01T00:00:00Z","seasons":[{"seasonNumber":1,"monitored":true}]}]`))
+			_, _ = fmt.Fprintf(w, `[{"id":11,"tvdbId":121361,"title":"Game of Thrones","year":2011,"status":"ended","seriesType":"standard","monitored":true,"seasonFolder":true,"path":%s,"rootFolderPath":%s,"qualityProfileId":3,"tags":[],"added":"2024-01-01T00:00:00Z","seasons":[{"seasonNumber":1,"monitored":true}]}]`, seriesJSON, rootJSON)
 		case "/api/v3/episode":
 			_, _ = fmt.Fprintf(w, `[{"id":201,"seriesId":11,"tvdbId":3254641,"episodeFileId":%d,"seasonNumber":1,"episodeNumber":1,"title":"Winter Is Coming","airDate":"2011-04-17","monitored":true}]`, fileID.Load())
 		case "/api/v3/episodefile":
-			_, _ = fmt.Fprintf(w, `[{"id":%d,"seriesId":11,"seasonNumber":1,"relativePath":"Season 01/S01E01.mkv","path":"/tv/Game of Thrones/Season 01/S01E01.mkv","size":4000000,"dateAdded":"2024-01-02T00:00:00Z","quality":{"quality":{"id":9,"name":"HDTV-1080p"},"revision":{"version":1,"real":0,"isRepack":false}}}]`, fileID.Load())
+			_, _ = fmt.Fprintf(w, `[{"id":%d,"seriesId":11,"seasonNumber":1,"relativePath":"Season 01/S01E01.mkv","path":%s,"size":4000000,"dateAdded":"2024-01-02T00:00:00Z","quality":{"quality":{"id":9,"name":"HDTV-1080p"},"revision":{"version":1,"real":0,"isRepack":false}}}]`, fileID.Load(), fileJSON)
 		case "/api/v3/blocklist", "/api/v3/history":
 			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
 		default:

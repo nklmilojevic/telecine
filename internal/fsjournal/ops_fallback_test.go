@@ -228,6 +228,14 @@ func TestABeforeCopyCheckRunsOnlyForTheCopyWithTheRecordedSize(t *testing.T) {
 				if err != nil || len(sizes) != 0 {
 					t.Fatalf("apply = %v after checks %v, want the link made unchecked", err, sizes)
 				}
+				srcInfo, serr := os.Lstat(src)
+				dstInfo, derr := os.Lstat(dst)
+				if serr != nil || derr != nil || !os.SameFile(srcInfo, dstInfo) {
+					t.Fatalf("destination %v (%v) is not a link to the source %v (%v)", dstInfo, derr, srcInfo, serr)
+				}
+				if _, err := g.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
 				return
 			}
 			if !errors.Is(err, refuse) || len(sizes) != 1 || sizes[0] != int64(len(grown)) {

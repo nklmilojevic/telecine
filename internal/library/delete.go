@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -212,7 +213,9 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 			return "", "", err
 		}
 	}
-	if media != "" && within(realBin, media) {
+	// A bind mount or a case alias names a folder by another spelling, so
+	// the folders are compared on disk too.
+	if media != "" && (within(realBin, media) || withinOnDisk(realBin, media)) {
 		return "", fmt.Sprintf("the recycle bin %q is inside %q, which a rescan would catalog again", bin, media), nil
 	}
 	base := root
@@ -231,19 +234,145 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 		return "", "", err
 	}
 	dest := filepath.Join(realBin, rel)
-	if within(dest, target) || media != "" && within(dest, media) {
+	if within(dest, target) || withinOnDisk(dest, target) || media != "" && (within(dest, media) || withinOnDisk(dest, media)) {
 		return "", fmt.Sprintf("the recycle bin %q would keep %q inside the folder being deleted", bin, target), nil
 	}
+	// A bind mount of a folder below the media's folder shares no
+	// ancestor with it: the bin's folders are compared with every folder
+	// of the tree, for the bin itself and, in a folder's delete, for the
+	// bin folder each of its files goes to.
+	tree := media
+	if tree == "" {
+		tree = target
+	}
+	folders, err := treeFolders(tree)
+	if err != nil {
+		return "", "", err
+	}
+	parents := []string{dest}
+	if d.folder {
+		seen := map[string]bool{}
+		err := filepath.WalkDir(target, func(p string, e fs.DirEntry, err error) error {
+			if err != nil || !e.Type().IsRegular() {
+				return err
+			}
+			sub, err := filepath.Rel(target, filepath.Dir(p))
+			if err != nil {
+				return err
+			}
+			if parent := filepath.Join(dest, sub); !seen[parent] {
+				seen[parent] = true
+				parents = append(parents, parent)
+			}
+			return nil
+		})
+		if err != nil {
+			return "", "", err
+		}
+	}
+	for _, parent := range parents {
+		if inside := folders.entered(parent); inside != "" {
+			return "", fmt.Sprintf("the recycle bin %q is the folder %q of the media being deleted", bin, inside), nil
+		}
+	}
 	return dest, "", nil
+}
+
+// statDir describes the folder at path, following symlinks. Tests replace
+// it to make one folder another's alias, as a bind mount does.
+var statDir = os.Stat
+
+// dirID is a folder's identity on disk.
+type dirID struct{ dev, ino uint64 }
+
+func dirIDOf(info os.FileInfo) (dirID, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return dirID{}, false
+	}
+	return dirID{dev: uint64(st.Dev), ino: st.Ino}, true //nolint:unconvert // Dev is int32 on darwin
+}
+
+// treeIndex holds the folders of a media's tree by their identity on disk,
+// and the folders outside it already looked up.
+type treeIndex struct {
+	byID    map[dirID]string
+	outside map[string]bool
+}
+
+// treeFolders indexes every folder of the tree at root by its identity.
+func treeFolders(root string) (*treeIndex, error) {
+	folders := &treeIndex{byID: map[dirID]string{}, outside: map[string]bool{}}
+	err := filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && p == root {
+				return filepath.SkipAll
+			}
+			if p != root && errors.Is(err, fs.ErrPermission) {
+				// A folder the service cannot list, such as a NAS's
+				// thumbnail folder, cannot hold a bin it can write and
+				// flush; it does not stop the delete of one file.
+				return filepath.SkipDir
+			}
+			return err
+		}
+		if !e.IsDir() {
+			return nil
+		}
+		info, err := statDir(p)
+		if err != nil {
+			return err
+		}
+		id, ok := dirIDOf(info)
+		if !ok {
+			return fmt.Errorf("folder %q has no identity to compare", p)
+		}
+		folders.byID[id] = p
+		return nil
+	})
+	return folders, err
+}
+
+// entered returns the folder of the tree that path, or an existing folder
+// above it, is on disk, or "" when none is. Each folder is looked up once:
+// one found outside the tree ends the walk for every path below it.
+func (folders *treeIndex) entered(path string) string {
+	if len(folders.byID) == 0 {
+		return ""
+	}
+	var walked []string
+	defer func() {
+		for _, p := range walked {
+			folders.outside[p] = true
+		}
+	}()
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if folders.outside[p] {
+			return ""
+		}
+		if info, err := statDir(p); err == nil && info.IsDir() {
+			if id, ok := dirIDOf(info); ok {
+				if inside, ok := folders.byID[id]; ok {
+					walked = nil
+					return inside
+				}
+			}
+		}
+		walked = append(walked, p)
+		if filepath.Dir(p) == p {
+			return ""
+		}
+	}
 }
 
 // recyclable returns why the files of target could not reach dest in the
 // recycle bin once the catalog forgets them, or "": a file the service
 // cannot read to verify or copy; a folder in the bin a file goes to that
-// the service cannot add to and flush; or, where a file is copied because the bin
-// folder it goes to is on another mount, too little room on that mount for
-// the copies it gets, or too few inodes for them and the folders the bin
-// lacks.
+// the service cannot add to and flush; where a file is copied because the
+// bin folder it goes to is on another mount, too little room on that mount
+// for the copies it gets; or too few inodes for the copies, the folders
+// the bin lacks and, on the source's filesystem, the hold folder standing
+// while they are made.
 func (d deletion) recyclable(bin, dest, target string) (string, error) {
 	srcInfo, err := os.Lstat(filepath.Dir(target))
 	if err != nil {
@@ -289,11 +418,12 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 			}
 			if !same || vol.dev != srcVol.dev {
 				p.vol = &vol
-				vols[vol.dev] = vol
-				for d := dir; d != existing && !added[d]; d = filepath.Dir(d) {
-					added[d] = true
-					inodes[vol.dev]++
-				}
+			}
+			// A rename adds the folders the bin lacks as a copy does.
+			vols[vol.dev] = vol
+			for d := dir; d != existing && !added[d]; d = filepath.Dir(d) {
+				added[d] = true
+				inodes[vol.dev]++
 			}
 		}
 		places[dir] = p
@@ -332,6 +462,14 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 	})
 	if err != nil || reason != "" {
 		return reason, err
+	}
+	if inodes[srcVol.dev] > 0 {
+		// The hold folder of the file being recycled stands while the bin
+		// takes the rest; holdable counted it alone.
+		if _, ok := vols[srcVol.dev]; !ok {
+			vols[srcVol.dev] = srcVol
+		}
+		inodes[srcVol.dev]++
 	}
 	for dev, n := range need {
 		if n > vols[dev].avail {

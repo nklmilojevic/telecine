@@ -108,6 +108,9 @@ func TestASeriesRescanThatFailsAfterSettlingReportsWhatItRefused(t *testing.T) {
 	if !strings.Contains(err.Error(), "kept") || !strings.Contains(err.Error(), filepath.Base(video)) {
 		t.Fatalf("rescan error = %v; want it to report the refused removal of %q", err, video)
 	}
+	if !strings.Contains(err.Error(), junk) {
+		t.Fatalf("rescan error = %v; want it to report the failed probe of %q too", err, junk)
+	}
 	if _, err := os.Stat(video); err != nil {
 		t.Fatalf("refused source: %v", err)
 	}

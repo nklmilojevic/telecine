@@ -148,9 +148,11 @@ func (d syncFailDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newNa
 	return d.Dir.RenameNoReplace(oldName, unwrapSyncFail(newDir), newName)
 }
 
+var errBinSync = errors.New("injected sync failure")
+
 func (d syncFailDir) Sync() error {
 	if d.f.armed.Load() && d.Name() == d.f.path {
-		return errors.New("injected sync failure")
+		return errBinSync
 	}
 	return d.Dir.Sync()
 }
@@ -189,8 +191,8 @@ func TestEpisodeUpgradeKeepsTheOldFileWhenItsNewRecycleBinCannotBeSynced(t *test
 	if _, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series: env.series, Episodes: env.episodes, SourcePath: src1080, DownloadID: "fail-bin-1080p",
 		SceneName: "Severance.S01E01.1080p.Bluray.x264-NEW", Naming: testTVNamingConfig(), IsUpgrade: true,
-	}); err == nil {
-		t.Fatal("upgrade succeeded although its recycle bin could not be synced")
+	}); !errors.Is(err, errBinSync) {
+		t.Fatalf("upgrade = %v; want it stopped by the failed sync of its recycle bin's parent", err)
 	}
 	if _, err := os.Stat(old.Path); err != nil {
 		t.Fatalf("replaced episode %q: %v; want it kept", old.Path, err)

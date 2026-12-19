@@ -1537,6 +1537,11 @@ func applyEpisodeFiles(
 			skipped[ef.ID] = struct{}{}
 			continue
 		}
+		// A reused row gains episode links as a new one does, so it is
+		// refused alike while a pending op still changes the file.
+		if err := pending.Refuse(ctx, fullPath); err != nil {
+			return nil, nil, err
+		}
 
 		if matched != nil {
 			idMap[ef.ID] = matched.ID
@@ -1553,9 +1558,6 @@ func applyEpisodeFiles(
 				matched.MediaInfoJson == miNull {
 				report.Counts.EpisodeFiles.Unchanged++
 				continue
-			}
-			if err := pending.Refuse(ctx, fullPath); err != nil {
-				return nil, nil, err
 			}
 			if !dryRun {
 				upd, uerr := q.UpdateEpisodeFile(ctx, sqlc.UpdateEpisodeFileParams{
@@ -1581,9 +1583,6 @@ func applyEpisodeFiles(
 			continue
 		}
 
-		if err := pending.Refuse(ctx, fullPath); err != nil {
-			return nil, nil, err
-		}
 		var assignedID int64
 		_, idUsed := usedIDs[ef.ID]
 		useExplicitID := efEmpty && ef.ID > 0 && !idUsed

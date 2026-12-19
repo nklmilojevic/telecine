@@ -176,3 +176,31 @@ func TestOpenOpsUnderAFolderMatchARemoveSourceAtItsSourceNotItsKeeper(t *testing
 		t.Fatalf("open ops under the keeper's folder %q = %v, %v; want none", e.src, got, err)
 	}
 }
+
+// A place reads its source and writes only its destination; neither
+// applying nor rolling it back touches the source's folder.
+func TestOpenOpsUnderAFolderMatchAPlaceAtItsDestinationNotItsSource(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	source := filepath.Join(e.src, "Arrival (2016).mkv")
+	dest := filepath.Join(e.rootB, "Arrival (2016)", "Arrival (2016).mkv")
+	openOp(t, e.st, "place", source, dest)
+	assertOpenUnder(t, e.st, filepath.Dir(dest))
+	got, err := library.OpenOpsUnder(context.Background(), e.st, e.src, fsjournal.Media{})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("open ops under the source's folder %q = %v, %v; want none", e.src, got, err)
+	}
+}
+
+// A retire changes the file it retires and reads its keeper, so only the
+// retired file's folder reports it.
+func TestOpenOpsUnderAFolderMatchARetireAtItsFileNotItsKeeper(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	retired := filepath.Join(e.rootB, "Arrival (2016)", "Arrival (2016).mkv")
+	keeper := filepath.Join(e.src, "Arrival (2016).mkv")
+	openOp(t, e.st, "retire", retired, keeper)
+	assertOpenUnder(t, e.st, filepath.Dir(retired))
+	got, err := library.OpenOpsUnder(context.Background(), e.st, e.src, fsjournal.Media{})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("open ops under the keeper's folder %q = %v, %v; want none", e.src, got, err)
+	}
+}

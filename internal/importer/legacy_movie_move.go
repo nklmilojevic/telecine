@@ -185,14 +185,25 @@ func (r legacyRoots) holdsRoot(path string) string {
 
 // resolutionPaths lists every path visited while resolving path one
 // component at a time: each prefix, each symlink, and each path a
-// symlink's target leads through. A missing component ends resolution.
+// symlink's target leads through. A target is not cleaned before it is
+// walked: a ".." after a symlink applies to the directory that symlink
+// resolved to, as the kernel applies it. A missing component ends
+// resolution.
 func resolutionPaths(path string) []string {
 	var out []string
-	rest := splitPath(filepath.Clean(path))
+	rest := splitPath(path)
 	cur := string(filepath.Separator)
 	for hops := 0; len(rest) > 0 && hops <= 255; {
-		next := filepath.Join(cur, rest[0])
+		name := rest[0]
 		rest = rest[1:]
+		switch name {
+		case ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, name)
 		out = append(out, next)
 		info, err := os.Lstat(next)
 		if err != nil {
@@ -206,12 +217,11 @@ func resolutionPaths(path string) []string {
 		if err != nil {
 			break
 		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(cur, target)
+		if filepath.IsAbs(target) {
+			cur = string(filepath.Separator)
 		}
 		hops++
-		rest = append(splitPath(filepath.Clean(target)), rest...)
-		cur = string(filepath.Separator)
+		rest = append(splitPath(target), rest...)
 	}
 	return out
 }

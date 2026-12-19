@@ -605,7 +605,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if adopted {
 		// Nothing the group did made the adopted link durable: its entry
 		// may still be only in memory when the catalog names it.
-		if err := syncAdoptedLink(imp.fsys(), primary.Path, destPath); err != nil {
+		if err := syncAdoptedLink(imp.fsys(), matchedRoot, primary.Path, destPath); err != nil {
 			return fail("File transfer failed", err)
 		}
 	}
@@ -843,7 +843,7 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 		}
 		legacyRead = true
 		var err error
-		if legacy, err = legacyMovedSources(ctx, imp.store.ReadQueries(), movieID); err != nil {
+		if legacy, err = fsjournal.RemovedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID)); err != nil {
 			return fmt.Errorf("list adopted source removals: %w", err)
 		}
 		return nil
@@ -952,64 +952,6 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 		}
 	}
 	return nil, domain.MovieFile{}, nil
-}
-
-// legacyMovedSources lists the finished source removals of committed
-// groups that placed nothing: those startup adopted from cleanup recorded
-// before the journal, and moves that adopted a hard link staged by hand.
-// Each names the download file, the catalogued keeper it was verified
-// against, and the files its group recorded leaving.
-func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]fsjournal.ImportedSource, error) {
-	rows, err := q.ListCommittedFileOpsForMedia(ctx, sqlc.ListCommittedFileOpsForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: movieID})
-	if err != nil {
-		return nil, err
-	}
-	placing := make(map[string]bool)
-	for _, row := range rows {
-		if fsjournal.Kind(row.Kind) == fsjournal.KindPlace {
-			placing[row.GroupID] = true
-		}
-	}
-	// The files each group recorded leaving, loaded once per group.
-	left := make(map[string][]fsjournal.LeftFile)
-	leftOf := func(group string) ([]fsjournal.LeftFile, error) {
-		if files, ok := left[group]; ok {
-			return files, nil
-		}
-		rows, err := q.ListFileOpLeftovers(ctx, group)
-		if err != nil {
-			return nil, fmt.Errorf("list files group %s left: %w", group, err)
-		}
-		files := []fsjournal.LeftFile{}
-		for _, l := range rows {
-			var id fsjournal.Identity
-			if err := json.Unmarshal([]byte(l.Identity), &id); err != nil {
-				return nil, fmt.Errorf("file %q group %s left: %w", l.Path, group, err)
-			}
-			files = append(files, fsjournal.LeftFile{Path: filepath.Clean(l.Path), ID: id})
-		}
-		left[group] = files
-		return files, nil
-	}
-	var out []fsjournal.ImportedSource
-	for _, row := range rows {
-		if fsjournal.Kind(row.Kind) != fsjournal.KindRemoveSource || row.Status != "done" || placing[row.GroupID] {
-			continue
-		}
-		var srcID, dstID fsjournal.Identity
-		if err := json.Unmarshal([]byte(row.SrcIdentity), &srcID); err != nil {
-			return nil, fmt.Errorf("op %d source identity: %w", row.ID, err)
-		}
-		if err := json.Unmarshal([]byte(row.DstIdentity), &dstID); err != nil {
-			return nil, fmt.Errorf("op %d keeper identity: %w", row.ID, err)
-		}
-		files, err := leftOf(row.GroupID)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, fsjournal.ImportedSource{Src: filepath.Clean(row.Src), Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: true, Left: slices.Clone(files)})
-	}
-	return out, nil
 }
 
 // placedKeeper returns the catalog entry among rows whose file is what the
@@ -1528,10 +1470,10 @@ func hasNativeParentStep(p string) bool {
 	return slices.Contains(strings.Split(p, string(filepath.Separator)), "..")
 }
 
-// syncAdoptedLink makes the adopted link at dst durable, its file and the
-// directory entry naming it, and checks it is still the download file at
-// src once both are on disk.
-func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
+// syncAdoptedLink makes the adopted link at dst durable, its file, the
+// directory entry naming it and those naming its folders up to root, and
+// checks it is still the download file at src once all are on disk.
+func syncAdoptedLink(fsys fsjournal.FS, root, src, dst string) error {
 	d, err := fsys.OpenDir(filepath.Dir(dst), ".")
 	if err != nil {
 		return fmt.Errorf("open the directory of %q: %w", dst, err)
@@ -1548,6 +1490,9 @@ func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
 	if err := d.Sync(); err != nil {
 		return fmt.Errorf("sync %q: %w", d.Name(), err)
 	}
+	if err := syncAncestors(fsys, root, filepath.Dir(dst)); err != nil {
+		return err
+	}
 	dinfo, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("inspect adopted file %q: %w", dst, err)
@@ -1561,6 +1506,27 @@ func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
 		return fmt.Errorf("inspect download file %q: %w", src, err)
 	} else if fsys.SysID(sinfo) != fsys.SysID(dinfo) {
 		return fmt.Errorf("%q is no longer the download file %q", dst, src)
+	}
+	return nil
+}
+
+// syncAncestors flushes each directory above dir up to root, so the entry
+// naming each folder below is durable. Unlike the journal's own folders,
+// an adopted link's folders may have been made by hand just now, so an
+// ancestor the service cannot flush, even one it may only search, fails
+// the adoption: nothing proves its entry durable.
+func syncAncestors(fsys fsjournal.FS, root, dir string) error {
+	root, dir = filepath.Clean(root), filepath.Clean(dir)
+	for d := dir; d != root && filepath.Dir(d) != d; {
+		d = filepath.Dir(d)
+		a, err := fsys.OpenDir(d, ".")
+		if err == nil {
+			err = a.Sync()
+			_ = a.Close()
+		}
+		if err != nil {
+			return fmt.Errorf("sync %q: %w", d, err)
+		}
 	}
 	return nil
 }
