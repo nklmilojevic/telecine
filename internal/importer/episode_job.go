@@ -516,6 +516,12 @@ type EpisodeRemoval struct {
 	Source string
 	// ClientTitle is the title the client reports now.
 	ClientTitle string
+	// ForMark proves the import whole for telling the client it finished,
+	// not for deleting the download: the plan's episodes may be named by
+	// the release title or its files, not only by a grab, and a plan with
+	// no inventory (an external download's) is not checked for videos
+	// added or changed since. Everything else is proven as for a removal.
+	ForMark bool
 }
 
 // ProveEpisodeDownload proves, for a caller holding the series' lock, that
@@ -539,7 +545,9 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		return err
 	}
 	plan := e.plan
-	if !plan.Targets.provesWholeDownload() || len(plan.EpisodeIDs) == 0 || len(plan.Inventory) == 0 ||
+	targeted := plan.Targets.provesWholeDownload() ||
+		r.ForMark && (plan.Targets == episodeTargetsRelease || plan.Targets == episodeTargetsInferred)
+	if !targeted || len(plan.EpisodeIDs) == 0 || len(plan.Inventory) == 0 && !r.ForMark ||
 		plan.ClientTitle == "" || plan.ClientTitle != strings.TrimSpace(r.ClientTitle) {
 		return ErrEpisodeDownloadUnproven
 	}
@@ -703,6 +711,11 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		if err := survives(path, binding.Destination); err != nil {
 			return err
 		}
+	}
+	if r.ForMark && len(plan.Inventory) == 0 {
+		// An external download's plan records no inventory: what was added
+		// or changed since cannot be told, which a mark does not need.
+		return nil
 	}
 	standing, err := e.standingImports(ctx, q)
 	if err != nil {

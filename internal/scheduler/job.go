@@ -470,9 +470,9 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	}
 	if !cleanup && !remove {
 		// A later mark is told only for an import proven whole, as a
-		// removal would prove it.
+		// removal would prove it, whatever named its targets.
 		if unfinished == nil && proof == nil {
-			proof = a.proveRemoval(ctx, p, lock, job, item)
+			proof = a.proveWhole(ctx, p, lock, job, item)
 		}
 		mark = unfinished == nil && proof == nil
 		return s.noRemoval(ctx, p.cfg, job, now)

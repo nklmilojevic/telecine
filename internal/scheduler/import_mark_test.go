@@ -3,6 +3,7 @@ package scheduler_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -261,36 +262,70 @@ func TestAWholeImportAfterABlockIsToldWhenItsMessagesWereNotWritten(t *testing.T
 // finished on a later poll: a later mark needs the whole import proven, as
 // a removal does, not only the warning's absence.
 func TestAPartialImportWhoseWarningWasNotWrittenIsNeverMarked(t *testing.T) {
+	for _, origin := range []string{"grab", "external"} {
+		t.Run(origin, func(t *testing.T) {
+			w := newGoldenWorld(t, goldenTV)
+			w.client.markMovesOut = true
+			c := &markerClient{goldenClient: w.client, category: "imported"}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			title := goldenTV.title("1080p.WEB-DL.x264", 1)
+			if origin == "grab" {
+				if err := goldenTV.grab(w, title); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.video(title)
+			seedFakeVideoFile(t, filepath.Join(w.dl, title, "Fallout.S03E09.1080p.WEB-DL.x264-GRP.mkv"), "no such episode", w.time().Add(-time.Minute))
+			w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+			// The first commit after the job is imported and its cleanup
+			// done fails: the import's warning.
+			ctx, cancel := context.WithCancel(w.ctx)
+			defer cancel()
+			w.st.SetCommitHook(func() {
+				if len(w.rows(`SELECT id FROM download_jobs WHERE state = 'imported'`)) == 1 &&
+					len(w.rows(`SELECT id FROM file_ops WHERE status IN ('intent', 'applied')`)) == 0 {
+					cancel()
+				}
+			})
+			_, _ = w.svc.RefreshMonitoredDownloads(ctx)
+			w.st.SetCommitHook(nil)
+			if ctx.Err() == nil || len(w.rows(fmt.Sprintf(`SELECT id FROM download_jobs WHERE state = 'imported' AND origin = %q AND status_messages NOT LIKE '%%Import blocked%%'`, origin))) != 1 {
+				t.Fatalf("jobs %v, want the import committed without its warning", w.rows(`SELECT origin, state, status_messages FROM download_jobs`))
+			}
+			for range 2 {
+				w.mustPoll()
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != 0 {
+				t.Fatalf("marked %v, want a partly imported download left unmarked", marked)
+			}
+		})
+	}
+}
+
+// An external TV import, which no grab targeted, whose recheck before
+// telling the client fails, is told on a later poll: it is proven whole for
+// telling, though only a grab's targets can prove it for a removal.
+func TestAnExternalTVImportWhoseMarkFailedIsMarkedOnALaterPoll(t *testing.T) {
 	w := newGoldenWorld(t, goldenTV)
 	w.client.markMovesOut = true
-	c := &markerClient{goldenClient: w.client, category: "imported"}
+	c := &markerClient{goldenClient: w.client, category: "imported", failListing: 2}
 	w.wrap = func(*goldenClient) download.Client { return c }
 	title := goldenTV.title("1080p.WEB-DL.x264", 1)
-	if err := goldenTV.grab(w, title); err != nil {
-		t.Fatal(err)
-	}
 	w.video(title)
-	seedFakeVideoFile(t, filepath.Join(w.dl, title, "Fallout.S03E09.1080p.WEB-DL.x264-GRP.mkv"), "no such episode", w.time().Add(-time.Minute))
 	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
-	// The first commit after the job is imported and its cleanup done
-	// fails: the import's warning.
-	ctx, cancel := context.WithCancel(w.ctx)
-	defer cancel()
-	w.st.SetCommitHook(func() {
-		if len(w.rows(`SELECT id FROM download_jobs WHERE state = 'imported'`)) == 1 &&
-			len(w.rows(`SELECT id FROM file_ops WHERE status IN ('intent', 'applied')`)) == 0 {
-			cancel()
-		}
-	})
-	_, _ = w.svc.RefreshMonitoredDownloads(ctx)
-	w.st.SetCommitHook(nil)
-	if ctx.Err() == nil || len(w.rows(`SELECT id FROM download_jobs WHERE state = 'imported' AND status_messages NOT LIKE '%Import blocked%'`)) != 1 {
-		t.Fatalf("jobs %v, want the import committed without its warning", w.rows(`SELECT state, status_messages FROM download_jobs`))
+	if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
+		t.Fatalf("poll = %+v, %v; want the import", res, err)
+	}
+	if got := w.rows(`SELECT origin FROM download_jobs`); len(got) != 1 || got[0]["origin"] != "external" {
+		t.Fatalf("jobs %v, want one external job", got)
+	}
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v after a failed recheck, want nothing yet", marked)
 	}
 	for range 2 {
 		w.mustPoll()
 	}
-	if marked := w.client.snapshotMarked(); len(marked) != 0 {
-		t.Fatalf("marked %v, want a partly imported download left unmarked", marked)
+	if marked := w.client.snapshotMarked(); len(marked) != 1 {
+		t.Fatalf("marked %v, want the import told once", marked)
 	}
 }
