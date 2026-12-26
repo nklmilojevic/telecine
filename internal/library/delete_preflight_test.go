@@ -31,6 +31,23 @@ func TestDeleteMovieFileRefusesAnImmutableFileAndKeepsItsRow(t *testing.T) {
 	assertContent(t, video, "video")
 }
 
+// Removing a file takes access to its folder, not to the file.
+func TestDeleteMovieFileDeletesAFileItCannotOpen(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a file without permissions")
+	}
+	e := newMoveEnv(t, nil)
+	video := e.cataloguedFile()
+	if err := os.Chmod(video, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile of a file without permissions: %v", err)
+	}
+	e.assertForgotten()
+	assertGone(t, video)
+}
+
 func TestDeleteMovieRemovesAnEmptyFolderItCannotWrite(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root writes any directory")
