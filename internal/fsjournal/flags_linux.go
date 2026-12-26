@@ -51,6 +51,14 @@ func pinnedByInodeFlags(path string) (bool, error) {
 		if errors.Is(err, unix.EPERM) {
 			return true, nil
 		}
+		// The kernel refuses an immutable file before it looks at the
+		// permissions, so EACCES says the file is not one. It may still be
+		// append-only, which nothing here can tell; removing a file takes
+		// no access to it, so that alone does not refuse it. NFS, which has
+		// no flags to read, gets here for every file it may not open.
+		if errors.Is(err, unix.EACCES) {
+			return false, nil
+		}
 	}
 	if err != nil {
 		return false, err
