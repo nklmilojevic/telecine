@@ -95,12 +95,14 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
           ARGS: ${{ matrix.args }}
-          SHARDED: crashtest|importer|fsjournal|library|scheduler
+          SHARDED: ./internal/crashtest ./internal/importer ./internal/fsjournal ./internal/library ./internal/scheduler
         run: |
           set -f
           if [ -z "$PACKAGES" ]; then
-            all=$(go list ./...)
-            PACKAGES=$(grep -vE "/internal/($SHARDED)$" <<<"$all")
+            all=$(go list -race ./...)
+            # shellcheck disable=SC2086 # a list of words
+            sharded=$(go list -race $SHARDED)
+            PACKAGES=$(grep -vxF "$sharded" <<<"$all")
           fi
           # shellcheck disable=SC2086 # both are lists of words
           go test -count=1 -race -timeout 25m $ARGS $PACKAGES
