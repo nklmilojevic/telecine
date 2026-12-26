@@ -102,20 +102,50 @@ func TestPinnedByFlagsReadsAWriteOnlyFileWhereStatxIsDenied(t *testing.T) {
 	}
 }
 
-// A file the service may neither read nor write is still one it can remove
-// from a folder it may write; a filesystem that does not report the flags
-// through statx, as NFS does not, must not have it refused for that.
-func TestUnremovableAllowsAnUnopenableFileWhereStatxDoesNotReportFlags(t *testing.T) {
+// A file the service may neither read nor write is one it can remove from
+// a folder it may write. Where statx does not report the flags, it is
+// refused only on a filesystem that has them, since they stay unknown; NFS
+// has none.
+func TestUnremovableOfAnUnopenableFileWhereStatxDoesNotReportFlags(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root opens a file without permissions")
 	}
-	statxReports(t, 0, 0)
 	path := filepath.Join(t.TempDir(), "movie.mkv")
 	if err := os.WriteFile(path, []byte("video"), 0o000); err != nil {
 		t.Fatal(err)
 	}
+	statxReports(t, 0, 0)
+	prev := getFlagsFn
+	t.Cleanup(func() { getFlagsFn = prev })
+
+	getFlagsFn = func(int) (int, error) { return 0, unix.ENOTTY }
 	if reason, err := Unremovable(path, SameMount); err != nil || reason != "" {
-		t.Fatalf("Unremovable = %q, %v; want removable", reason, err)
+		t.Errorf("Unremovable without inode flags = %q, %v; want removable", reason, err)
+	}
+	getFlagsFn = func(int) (int, error) { return 0, nil }
+	if _, err := Unremovable(path, SameMount); !errors.Is(err, unix.EACCES) {
+		t.Errorf("Unremovable with unknown inode flags = %v; want EACCES", err)
+	}
+}
+
+// The kernel refuses to open an immutable file for writing with EPERM,
+// whatever its permissions, so one the service cannot read is still known.
+func TestPinnedByFlagsTakesEPERMFromTheAppendOpenAsImmutable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "movie.mkv")
+	if err := os.WriteFile(path, []byte("video"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	statxReports(t, 0, 0)
+	prev := openFn
+	openFn = func(_ string, mode int, _ uint32) (int, error) {
+		if mode&unix.O_ACCMODE == unix.O_RDONLY {
+			return -1, unix.EACCES
+		}
+		return -1, unix.EPERM
+	}
+	t.Cleanup(func() { openFn = prev })
+	if pinned, err := pinnedByFlags(path); err != nil || !pinned {
+		t.Fatalf("pinnedByFlags = %v, %v; want true, nil", pinned, err)
 	}
 }
 

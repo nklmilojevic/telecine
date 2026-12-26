@@ -2,11 +2,17 @@ package fsjournal
 
 import (
 	"errors"
+	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
 
-var statxFn = unix.Statx
+// Tests replace these to act as another kernel or filesystem.
+var (
+	statxFn    = unix.Statx
+	openFn     = unix.Open
+	getFlagsFn = func(fd int) (int, error) { return unix.IoctlGetInt(fd, unix.FS_IOC_GETFLAGS) }
+)
 
 // pinnedByFlags reports whether the immutable or append-only attribute of
 // the entry at path, not followed, stops the service renaming or removing
@@ -41,31 +47,25 @@ func pinnedByInodeFlags(path string) (bool, error) {
 	if mode := st.Mode & unix.S_IFMT; mode != unix.S_IFREG && mode != unix.S_IFDIR {
 		return false, nil
 	}
-	const openFlags = unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
-	fd, err := unix.Open(path, unix.O_RDONLY|openFlags, 0)
+	flags, err := inodeFlags(path, unix.O_RDONLY)
 	if errors.Is(err, unix.EACCES) && st.Mode&unix.S_IFMT == unix.S_IFREG {
 		// A file the service may only write is opened for appending, which
 		// neither truncates nor writes it. Only an immutable file refuses
 		// that with EPERM, so the refusal is the flag.
-		fd, err = unix.Open(path, unix.O_WRONLY|unix.O_APPEND|openFlags, 0)
+		flags, err = inodeFlags(path, unix.O_WRONLY|unix.O_APPEND)
 		if errors.Is(err, unix.EPERM) {
 			return true, nil
 		}
-		// The kernel refuses an immutable file before it looks at the
-		// permissions, so EACCES says the file is not one. It may still be
-		// append-only, which nothing here can tell; removing a file takes
-		// no access to it, so that alone does not refuse it. NFS, which has
-		// no flags to read, gets here for every file it may not open.
 		if errors.Is(err, unix.EACCES) {
-			return false, nil
+			// Removing a file takes no access to it, so one the service
+			// cannot open is refused only where it may have flags: its
+			// folder tells whether the filesystem, unlike NFS, keeps any.
+			if _, dirErr := inodeFlags(filepath.Dir(path), unix.O_RDONLY); noInodeFlags(dirErr) {
+				return false, nil
+			}
 		}
 	}
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = unix.Close(fd) }()
-	flags, err := unix.IoctlGetInt(fd, unix.FS_IOC_GETFLAGS)
-	if errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.EOPNOTSUPP) {
+	if noInodeFlags(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -74,4 +74,21 @@ func pinnedByInodeFlags(path string) (bool, error) {
 	// FS_IMMUTABLE_FL and FS_APPEND_FL, which statx reports as these.
 	const pinned = unix.STATX_ATTR_IMMUTABLE | unix.STATX_ATTR_APPEND
 	return flags&pinned != 0, nil
+}
+
+// inodeFlags returns the FS_IOC_GETFLAGS flags of the entry at path, not
+// followed, opened with the access mode given.
+func inodeFlags(path string, mode int) (int, error) {
+	fd, err := openFn(path, mode|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return getFlagsFn(fd)
+}
+
+// noInodeFlags reports whether err is FS_IOC_GETFLAGS saying that the
+// filesystem has no inode flags.
+func noInodeFlags(err error) bool {
+	return errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.EOPNOTSUPP)
 }
