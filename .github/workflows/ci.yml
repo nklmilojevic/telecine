@@ -46,10 +46,34 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  go:
-    name: Go build, test & lint
+  go-test:
+    name: Go tests (${{ matrix.shard }})
     needs: [web]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Shards that share a package split it with -run and -skip of one
+        # pattern, so every test is in exactly one. "rest" leaves out the
+        # packages in SHARDED; keep that list equal to those named here.
+        include:
+          - shard: crashtest movie
+            packages: ./internal/crashtest
+            args: -run ^TestEveryAbortPointKeepsTheInvariants$/^movie$
+          - shard: crashtest other
+            packages: ./internal/crashtest
+            args: -skip ^TestEveryAbortPointKeepsTheInvariants$/^movie$
+          - shard: importer A E I
+            packages: ./internal/importer
+            args: -run ^Test[AEI]
+          - shard: importer other
+            packages: ./internal/importer
+            args: -skip ^Test[AEI]
+          - shard: fsjournal library
+            packages: ./internal/fsjournal ./internal/library
+          - shard: scheduler
+            packages: ./internal/scheduler
+          - shard: rest
     steps:
       - uses: actions/checkout@v4
 
@@ -67,16 +91,60 @@ jobs:
       - name: Install ffprobe
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
+      - name: Test with race detector
+        env:
+          PACKAGES: ${{ matrix.packages }}
+          ARGS: ${{ matrix.args }}
+          SHARDED: crashtest|importer|fsjournal|library|scheduler
+        run: |
+          set -f
+          if [ -z "$PACKAGES" ]; then
+            all=$(go list ./...)
+            PACKAGES=$(grep -vE "/internal/($SHARDED)$" <<<"$all")
+          fi
+          # shellcheck disable=SC2086 # both are lists of words
+          go test -count=1 -race -timeout 25m $ARGS $PACKAGES
+
+  go-lint:
+    name: Go build & lint
+    needs: [web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built web UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: webui-dist
+          path: internal/webui/dist
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Build static binary
         run: CGO_ENABLED=0 go build -o bin/telecine ./cmd/telecine
-
-      - name: Test with race detector
-        run: go test -count=1 -race -timeout 25m ./...
 
       - name: Lint
         uses: golangci/golangci-lint-action@v7
         with:
           version: latest
+
+  # The required check on main. It runs even when a job it needs failed: a
+  # skipped required check counts as passed.
+  go:
+    name: Go build, test & lint
+    needs: [web, go-test, go-lint]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every Go job to have passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [ "$RESULTS" = "success success success" ]
 
   go-macos:
     name: Go build, test & lint (macOS)
