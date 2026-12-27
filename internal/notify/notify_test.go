@@ -510,12 +510,14 @@ func TestJellyfinNotifier(t *testing.T) {
 		updatedPayload jellyfinMoviesUpdatedRequest
 		refreshHit     bool
 		gotTokens      []string
+		gotAuth        []string
 		return404      bool
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		gotTokens = append(gotTokens, r.Header.Get("X-Emby-Token"))
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
 		should404 := return404
 		mu.Unlock()
 
@@ -606,6 +608,11 @@ func TestJellyfinNotifier(t *testing.T) {
 	for _, tok := range gotTokens {
 		if tok != "jellyfin-secret-api-key" {
 			t.Errorf("X-Emby-Token = %q, want jellyfin-secret-api-key", tok)
+		}
+	}
+	for _, auth := range gotAuth {
+		if want := `MediaBrowser Token="jellyfin-secret-api-key"`; auth != want {
+			t.Errorf("Authorization = %q, want %q", auth, want)
 		}
 	}
 }
