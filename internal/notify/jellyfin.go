@@ -108,7 +108,9 @@ func (j *jellyfinNotifier) headers() map[string]string {
 		return nil
 	}
 	return map[string]string{
-		"X-Emby-Token": j.settings.APIKey,
+		// Jellyfin 12 ignores X-Emby-Token by default; Emby still documents it.
+		"Authorization": fmt.Sprintf("MediaBrowser Token=\"%s\"", j.settings.APIKey),
+		"X-Emby-Token":  j.settings.APIKey,
 	}
 }
 
